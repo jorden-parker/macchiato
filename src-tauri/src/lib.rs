@@ -3,6 +3,7 @@ mod memory;
 mod preview;
 mod security;
 mod server;
+mod session;
 mod state;
 mod tools;
 mod workspace;
@@ -43,6 +44,7 @@ pub fn run() {
             llm::check_local_runtime,
             llm::stream_chat_completion,
             llm::cancel_chat_stream,
+            llm::complete_chat_once,
             server::start_dev_server,
             server::stop_dev_server,
             server::list_running_servers,
@@ -51,6 +53,10 @@ pub fn run() {
             memory::save_memory,
             memory::delete_memory,
             memory::search_memories,
+            session::list_workspace_sessions,
+            session::load_workspace_session,
+            session::save_workspace_session,
+            session::delete_workspace_session,
             preview::open_preview_browser,
             preview::update_preview_bounds,
             preview::reload_preview_browser,

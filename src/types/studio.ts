@@ -173,3 +173,41 @@ export interface PendingApproval {
   safetyReason?: string;
   resolve: (approved: boolean) => void;
 }
+
+export interface ConversationCheckpoint {
+  summary: string;
+  compactedTurnCount: number;
+  compactedThroughTurnId: string;
+  updatedAt: string;
+}
+
+export interface StoredSession {
+  id: string;
+  title: string;
+  turns: ChatTurn[];
+  checkpoint: ConversationCheckpoint | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionSummaryInfo {
+  id: string;
+  title: string;
+  turnCount: number;
+  hasCheckpoint: boolean;
+  updatedAt: string;
+}
+
+export interface WorkspaceSessionsSnapshot {
+  activeSession: StoredSession | null;
+  sessions: SessionSummaryInfo[];
+}
+
+export interface ContextUsageMetrics {
+  estimatedTokens: number;
+  contextWindow: number;
+  percentUsed: number;
+  shouldAutoCompact: boolean;
+  compactedTurnCount: number;
+  activeTurnCount: number;
+}

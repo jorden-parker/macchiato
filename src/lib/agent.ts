@@ -1,6 +1,7 @@
 import type {
   ApprovalMode,
   ChatTurn,
+  ConversationCheckpoint,
   FileEditOperation,
   MascotMood,
   MemoryCategory,
@@ -16,9 +17,11 @@ import {
   applyWorkspaceEdit,
   applyWorkspaceMultiEdit,
   assessCommandSafety,
+  completeChatOnce,
   deleteMemory,
   findWorkspaceFiles,
   getDevServerLogs,
+  isTauriEnvironment,
   listWorkspaceDirectory,
   listenToStreamChunks,
   listenToStreamFinished,
@@ -35,6 +38,11 @@ import {
   streamChatCompletion,
   writeWorkspaceFile,
 } from "./bridge";
+import {
+  buildContextWireMessages,
+  compactConversationTurns,
+  computeContextUsageMetrics,
+} from "./context";
 import { formatLocalWebDocsResults, searchLocalWebDocs } from "./knowledge";
 import { composeSystemPrompt } from "./playbooks";
 
@@ -436,6 +444,7 @@ export interface AgentTurnCallbacks {
   onMemoriesMutated?: () => void;
   onOpenPreviewUrl: (url: string) => void;
   onStreamIdAssigned: (requestId: string | null) => void;
+  onCheckpointUpdated?: (checkpoint: ConversationCheckpoint) => void;
 }
 
 const MAX_AGENT_ITERATIONS = 16;
@@ -447,6 +456,7 @@ export async function runAgentConversationTurn(params: {
   projectStack: ProjectStackReport | null;
   approvalMode: ApprovalMode;
   memories?: MemorySnapshot | null;
+  checkpoint?: ConversationCheckpoint | null;
   activeFilePath?: string | null;
   activeServerUrl?: string | null;
   callbacks: AgentTurnCallbacks;
@@ -458,38 +468,54 @@ export async function runAgentConversationTurn(params: {
     projectStack,
     approvalMode,
     memories,
+    checkpoint,
     activeFilePath,
     activeServerUrl,
     callbacks,
   } = params;
 
   const systemPrompt = composeSystemPrompt(activePlaybooks, projectStack, memories);
-  const volatileContext = buildVolatileTurnContext({
-    activeFilePath,
-    activeServerUrl,
-    history,
+  let activeCheckpoint = checkpoint ?? null;
+
+  const usage = computeContextUsageMetrics({
+    systemPrompt,
+    turns: history,
+    checkpoint: activeCheckpoint,
+    contextWindow: runtimeConfig.contextWindow,
   });
 
-  const wireMessages: Array<Record<string, unknown>> = [
-    { role: "system", content: systemPrompt },
-    ...history.map((turn) => ({
-      role: turn.role,
-      content: turn.content,
-    })),
-  ];
+  if (usage.shouldAutoCompact) {
+    const nextCheckpoint = await compactConversationTurns({
+      turns: history,
+      previousCheckpoint: activeCheckpoint,
+      summarizeWithLlm: async (messages) =>
+        isTauriEnvironment()
+          ? await completeChatOnce({
+              baseUrl: runtimeConfig.baseUrl,
+              backend: runtimeConfig.backend,
+              model: runtimeConfig.model,
+              temperature: 0.1,
+              contextWindow: runtimeConfig.contextWindow,
+              maxTokens: 900,
+              disableThinking: true,
+              messages,
+            })
+          : null,
+    });
 
-  if (volatileContext) {
-    for (let index = wireMessages.length - 1; index >= 1; index--) {
-      if (wireMessages[index]?.role === "user") {
-        const existingContent = String(wireMessages[index].content ?? "");
-        wireMessages[index] = {
-          ...wireMessages[index],
-          content: existingContent ? `${existingContent}\n\n${volatileContext}` : volatileContext,
-        };
-        break;
-      }
+    if (nextCheckpoint) {
+      activeCheckpoint = nextCheckpoint;
+      callbacks.onCheckpointUpdated?.(nextCheckpoint);
     }
   }
+
+  const wireMessages = buildContextWireMessages({
+    systemPrompt,
+    turns: history,
+    checkpoint: activeCheckpoint,
+    activeFilePath,
+    activeServerUrl,
+  });
 
   let combinedContent = "";
   const allToolRecords: ToolCallRecord[] = [];

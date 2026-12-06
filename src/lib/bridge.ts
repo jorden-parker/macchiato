@@ -17,6 +17,8 @@ import type {
   RunningServerInfo,
   RuntimeBackend,
   RuntimeHealthReport,
+  StoredSession,
+  WorkspaceSessionsSnapshot,
 } from "../types/studio";
 
 export interface StreamChunkEvent {
@@ -208,6 +210,35 @@ export function streamChatCompletion(request: {
 
 export function cancelChatStream(requestId: string): Promise<void> {
   return invoke<void>("cancel_chat_stream", { requestId });
+}
+
+export function completeChatOnce(request: {
+  baseUrl: string;
+  backend?: RuntimeBackend;
+  model: string;
+  temperature: number;
+  contextWindow: number;
+  maxTokens: number;
+  disableThinking: boolean;
+  messages: unknown[];
+}): Promise<string> {
+  return invoke<string>("complete_chat_once", { request });
+}
+
+export function listWorkspaceSessions(): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>("list_workspace_sessions");
+}
+
+export function loadWorkspaceSession(sessionId: string): Promise<StoredSession | null> {
+  return invoke<StoredSession | null>("load_workspace_session", { sessionId });
+}
+
+export function saveWorkspaceSession(session: StoredSession): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>("save_workspace_session", { session });
+}
+
+export function deleteWorkspaceSession(sessionId: string): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>("delete_workspace_session", { sessionId });
 }
 
 export function startDevServer(command: string): Promise<RunningServerInfo> {

@@ -32,6 +32,20 @@ pub struct ChatStreamRequest {
     pub tools: Vec<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatOnceRequest {
+    pub base_url: String,
+    #[serde(default)]
+    pub backend: Option<String>,
+    pub model: String,
+    pub temperature: f32,
+    pub context_window: u32,
+    pub max_tokens: u32,
+    pub disable_thinking: bool,
+    pub messages: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamChunkPayload {
@@ -49,18 +63,15 @@ struct StreamFinishedPayload {
     error: Option<String>,
 }
 
-fn resolve_backend(request: &ChatStreamRequest) -> &'static str {
-    let normalized = request
-        .backend
-        .as_deref()
-        .map(|value| value.trim().to_lowercase());
+fn resolve_backend(backend: Option<&str>, base_url: &str) -> &'static str {
+    let normalized = backend.map(|value| value.trim().to_lowercase());
     match normalized.as_deref() {
         Some("ollama") => "ollama",
         Some("mlx") => "mlx",
         Some("llama_cpp") => "llama_cpp",
         Some("openai_compatible") => "openai_compatible",
         _ => {
-            if request.base_url.contains(":11434") {
+            if base_url.contains(":11434") {
                 "ollama"
             } else {
                 "openai_compatible"
@@ -69,8 +80,43 @@ fn resolve_backend(request: &ChatStreamRequest) -> &'static str {
     }
 }
 
+fn apply_backend_options(
+    payload: &mut Value,
+    backend: &str,
+    context_window: u32,
+    disable_thinking: bool,
+) {
+    match backend {
+        "ollama" => {
+            payload["options"] = json!({
+                "num_ctx": context_window,
+            });
+            payload["keep_alive"] = Value::String("30m".to_string());
+            if disable_thinking {
+                payload["think"] = Value::Bool(false);
+            }
+        }
+        "mlx" => {
+            if disable_thinking {
+                payload["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                });
+            }
+        }
+        "llama_cpp" => {
+            payload["cache_prompt"] = Value::Bool(true);
+            if disable_thinking {
+                payload["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn build_chat_completion_payload(request: &ChatStreamRequest) -> Value {
-    let backend = resolve_backend(request);
+    let backend = resolve_backend(request.backend.as_deref(), &request.base_url);
 
     let mut payload = json!({
         "model": request.model,
@@ -85,33 +131,33 @@ pub fn build_chat_completion_payload(request: &ChatStreamRequest) -> Value {
         payload["tool_choice"] = Value::String("auto".to_string());
     }
 
-    match backend {
-        "ollama" => {
-            payload["options"] = json!({
-                "num_ctx": request.context_window,
-            });
-            payload["keep_alive"] = Value::String("30m".to_string());
-            if request.disable_thinking {
-                payload["think"] = Value::Bool(false);
-            }
-        }
-        "mlx" => {
-            if request.disable_thinking {
-                payload["chat_template_kwargs"] = json!({
-                    "enable_thinking": false,
-                });
-            }
-        }
-        "llama_cpp" => {
-            payload["cache_prompt"] = Value::Bool(true);
-            if request.disable_thinking {
-                payload["chat_template_kwargs"] = json!({
-                    "enable_thinking": false,
-                });
-            }
-        }
-        _ => {}
-    }
+    apply_backend_options(
+        &mut payload,
+        backend,
+        request.context_window,
+        request.disable_thinking,
+    );
+
+    payload
+}
+
+pub fn build_chat_once_payload(request: &ChatOnceRequest) -> Value {
+    let backend = resolve_backend(request.backend.as_deref(), &request.base_url);
+
+    let mut payload = json!({
+        "model": request.model,
+        "messages": request.messages,
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+        "stream": false,
+    });
+
+    apply_backend_options(
+        &mut payload,
+        backend,
+        request.context_window,
+        request.disable_thinking,
+    );
 
     payload
 }
@@ -304,6 +350,49 @@ pub fn cancel_chat_stream(request_id: String, state: State<'_, AppState>) -> Res
     Ok(())
 }
 
+#[tauri::command]
+pub async fn complete_chat_once(
+    request: ChatOnceRequest,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let validated_base_url = validate_local_runtime_url(&request.base_url)?;
+    let endpoint = format!("{}/chat/completions", validated_base_url);
+    let payload = build_chat_once_payload(&request);
+
+    let response = state
+        .http_client
+        .post(&endpoint)
+        .timeout(std::time::Duration::from_secs(30))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| format!("Failed to connect to local runtime: {}", err))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        return Err(format!("Local runtime error ({}): {}", status, body_text));
+    }
+
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|err| format!("Invalid completion response from local runtime: {}", err))?;
+
+    let content = body
+        .get("choices")
+        .and_then(|value| value.as_array())
+        .and_then(|array| array.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "Local runtime returned an empty completion response.".to_string())?;
+
+    Ok(content.to_string())
+}
+
 fn emit_parsed_sse_chunk(app: &AppHandle, request_id: &str, parsed: &Value) {
     let Some(choice) = parsed
         .get("choices")
@@ -435,5 +524,44 @@ mod tests {
         let explicit_payload = build_chat_completion_payload(&explicit);
         assert!(explicit_payload.get("options").is_none());
         assert!(explicit_payload.get("think").is_none());
+    }
+
+    #[test]
+    fn builds_chat_once_payload_with_stream_false_and_backend_flags() {
+        let ollama_req = ChatOnceRequest {
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            backend: None,
+            model: "qwen3-coder".to_string(),
+            temperature: 0.1,
+            context_window: 16384,
+            max_tokens: 1024,
+            disable_thinking: true,
+            messages: vec![json!({"role": "user", "content": "summarize"})],
+        };
+        let ollama_payload = build_chat_once_payload(&ollama_req);
+        assert_eq!(ollama_payload["stream"], json!(false));
+        assert!(ollama_payload.get("tools").is_none());
+        assert!(ollama_payload.get("tool_choice").is_none());
+        assert_eq!(ollama_payload["options"]["num_ctx"], json!(16384));
+        assert_eq!(ollama_payload["keep_alive"], json!("30m"));
+        assert_eq!(ollama_payload["think"], json!(false));
+
+        let llama_req = ChatOnceRequest {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            backend: Some("llama_cpp".to_string()),
+            model: "qwen3-coder".to_string(),
+            temperature: 0.1,
+            context_window: 16384,
+            max_tokens: 1024,
+            disable_thinking: true,
+            messages: vec![json!({"role": "user", "content": "summarize"})],
+        };
+        let llama_payload = build_chat_once_payload(&llama_req);
+        assert_eq!(llama_payload["stream"], json!(false));
+        assert_eq!(llama_payload["cache_prompt"], json!(true));
+        assert_eq!(
+            llama_payload["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
     }
 }

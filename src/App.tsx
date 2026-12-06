@@ -1,5 +1,5 @@
 import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatWorkspacePane } from "./components/ChatWorkspacePane";
 import { FileTreeSidebar } from "./components/FileTreeSidebar";
 import { PreviewAndServerPane } from "./components/PreviewAndServerPane";
@@ -8,26 +8,38 @@ import { runAgentConversationTurn } from "./lib/agent";
 import {
   cancelChatStream,
   checkLocalRuntime,
+  completeChatOnce,
   deleteMemory,
+  deleteWorkspaceSession,
   isTauriEnvironment,
   listEditSnapshots,
   listMemories,
+  listWorkspaceSessions,
   listWorkspaceTree,
   listenToDevServerExits,
   listenToDevServerLogs,
   listenToDevServerUrls,
+  loadWorkspaceSession,
   pickWorkspaceFolder,
   readWorkspaceFile,
   restoreEditSnapshot,
   saveMemory,
+  saveWorkspaceSession,
   setWorkspacePath,
   startDevServer,
   stopDevServer,
 } from "./lib/bridge";
+import {
+  compactConversationTurns,
+  computeContextUsageMetrics,
+  deriveSessionTitle,
+} from "./lib/context";
+import { composeSystemPrompt } from "./lib/playbooks";
 import { createRuntimeConfigFromProfile, normalizeRuntimeConfig } from "./lib/profiles";
 import type {
   ApprovalMode,
   ChatTurn,
+  ConversationCheckpoint,
   FileSnapshot,
   FileTreeEntry,
   MascotMood,
@@ -40,6 +52,8 @@ import type {
   RunningServerInfo,
   RuntimeConfig,
   RuntimeHealthReport,
+  SessionSummaryInfo,
+  ToolCallRecord,
 } from "./types/studio";
 
 const STORAGE_KEY_CONFIG = "macchiato.runtimeConfig.v1";
@@ -74,7 +88,12 @@ export function App() {
   ]);
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
   const [mood, setMood] = useState<MascotMood>("idle");
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => crypto.randomUUID());
+  const [sessionCreatedAt, setSessionCreatedAt] = useState(() => new Date().toISOString());
+  const [sessions, setSessions] = useState<SessionSummaryInfo[]>([]);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [checkpoint, setCheckpoint] = useState<ConversationCheckpoint | null>(null);
+  const [isCompacting, setIsCompacting] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
   const [memories, setMemories] = useState<MemorySnapshot | null>(null);
@@ -122,11 +141,59 @@ export function App() {
     } catch {}
   }, []);
 
+  const refreshWorkspaceSessions = useCallback(async () => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    try {
+      const snapshot = await listWorkspaceSessions();
+      setSessions(snapshot.sessions);
+      if (snapshot.activeSession) {
+        setActiveSessionId(snapshot.activeSession.id);
+        setSessionCreatedAt(snapshot.activeSession.createdAt);
+        setTurns(snapshot.activeSession.turns);
+        setCheckpoint(snapshot.activeSession.checkpoint);
+      } else {
+        setActiveSessionId(crypto.randomUUID());
+        setSessionCreatedAt(new Date().toISOString());
+        setTurns([]);
+        setCheckpoint(null);
+      }
+      setMood("idle");
+    } catch {}
+  }, []);
+
+  const persistActiveSession = useCallback(
+    async (
+      nextTurns: ChatTurn[],
+      nextCheckpoint: ConversationCheckpoint | null,
+      sessionId: string,
+      createdAt: string,
+    ) => {
+      if (!isTauriEnvironment() || nextTurns.length === 0) {
+        return;
+      }
+      try {
+        const snapshot = await saveWorkspaceSession({
+          id: sessionId,
+          title: deriveSessionTitle(nextTurns),
+          turns: nextTurns,
+          checkpoint: nextCheckpoint,
+          createdAt,
+          updatedAt: new Date().toISOString(),
+        });
+        setSessions(snapshot.sessions);
+      } catch {}
+    },
+    [],
+  );
+
   const initialBaseUrlRef = useRef(runtimeConfig.baseUrl);
   useEffect(() => {
     void refreshRuntimeHealth(initialBaseUrlRef.current);
     void refreshMemories();
-  }, [refreshMemories, refreshRuntimeHealth]);
+    void refreshWorkspaceSessions();
+  }, [refreshMemories, refreshRuntimeHealth, refreshWorkspaceSessions]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -214,7 +281,7 @@ export function App() {
     }
     setSelectedFilePath(null);
     setSelectedFileContent(null);
-    await Promise.all([refreshWorkspace(), refreshMemories()]);
+    await Promise.all([refreshWorkspace(), refreshMemories(), refreshWorkspaceSessions()]);
   };
 
   const handleSaveMemory = useCallback(
@@ -296,18 +363,27 @@ export function App() {
     setTurns([...nextHistory, placeholderAssistant]);
     setIsStreaming(true);
 
+    let latestCheckpoint = checkpoint;
+    let latestAssistantContent = "";
+    let latestToolCalls: ToolCallRecord[] = [];
+    const currentSessionId = activeSessionId;
+    const currentSessionCreatedAt = sessionCreatedAt;
+
     try {
-      await runAgentConversationTurn({
+      const result = await runAgentConversationTurn({
         history: nextHistory,
         runtimeConfig,
         activePlaybooks,
         projectStack: stack,
         approvalMode,
         memories,
+        checkpoint,
         activeFilePath: selectedFilePath,
         activeServerUrl: runningServers.find((server) => server.detectedUrl)?.detectedUrl ?? null,
         callbacks: {
           onAssistantUpdate: (content, toolCalls) => {
+            latestAssistantContent = content;
+            latestToolCalls = toolCalls;
             setTurns((previous) =>
               previous.map((turn) =>
                 turn.id === assistantTurnId ? { ...turn, content, toolCalls } : turn,
@@ -329,28 +405,154 @@ export function App() {
           onStreamIdAssigned: (requestId) => {
             activeStreamIdRef.current = requestId;
           },
+          onCheckpointUpdated: (next) => {
+            latestCheckpoint = next;
+            setCheckpoint(next);
+          },
         },
       });
+
+      const finalTurns: ChatTurn[] = [
+        ...nextHistory,
+        {
+          ...placeholderAssistant,
+          content: result.content,
+          toolCalls: result.toolCalls,
+        },
+      ];
+      void persistActiveSession(
+        finalTurns,
+        latestCheckpoint,
+        currentSessionId,
+        currentSessionCreatedAt,
+      );
     } catch (err) {
       const errorText = err instanceof Error ? err.message : String(err);
       setMood("error");
+      const errorContent = latestAssistantContent
+        ? `${latestAssistantContent}\n\nError: ${errorText}`
+        : `Could not complete request: ${errorText}`;
       setTurns((previous) =>
         previous.map((turn) =>
           turn.id === assistantTurnId
             ? {
                 ...turn,
-                content: turn.content
-                  ? `${turn.content}\n\nError: ${errorText}`
-                  : `Could not complete request: ${errorText}`,
+                content: errorContent,
               }
             : turn,
         ),
+      );
+      const finalTurns: ChatTurn[] = [
+        ...nextHistory,
+        {
+          ...placeholderAssistant,
+          content: errorContent,
+          toolCalls: latestToolCalls,
+        },
+      ];
+      void persistActiveSession(
+        finalTurns,
+        latestCheckpoint,
+        currentSessionId,
+        currentSessionCreatedAt,
       );
     } finally {
       setIsStreaming(false);
       activeStreamIdRef.current = null;
     }
   };
+
+  const handleNewSession = () => {
+    if (isStreaming) {
+      return;
+    }
+    setActiveSessionId(crypto.randomUUID());
+    setSessionCreatedAt(new Date().toISOString());
+    setTurns([]);
+    setCheckpoint(null);
+    setMood("idle");
+  };
+
+  const handleSelectSession = async (sessionId: string) => {
+    if (!isTauriEnvironment() || isStreaming || sessionId === activeSessionId) {
+      return;
+    }
+    try {
+      const loaded = await loadWorkspaceSession(sessionId);
+      if (!loaded) {
+        return;
+      }
+      setActiveSessionId(loaded.id);
+      setSessionCreatedAt(loaded.createdAt);
+      setTurns(loaded.turns);
+      setCheckpoint(loaded.checkpoint);
+      setMood("idle");
+    } catch {}
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    if (!isTauriEnvironment() || isStreaming) {
+      return;
+    }
+    try {
+      const snapshot = await deleteWorkspaceSession(sessionId);
+      setSessions(snapshot.sessions);
+      if (sessionId === activeSessionId) {
+        if (snapshot.activeSession) {
+          setActiveSessionId(snapshot.activeSession.id);
+          setSessionCreatedAt(snapshot.activeSession.createdAt);
+          setTurns(snapshot.activeSession.turns);
+          setCheckpoint(snapshot.activeSession.checkpoint);
+          setMood("idle");
+        } else {
+          handleNewSession();
+        }
+      }
+    } catch {}
+  };
+
+  const handleManualCompact = async () => {
+    if (isStreaming || isCompacting) {
+      return;
+    }
+    setIsCompacting(true);
+    try {
+      const nextCheckpoint = await compactConversationTurns({
+        turns,
+        previousCheckpoint: checkpoint,
+        summarizeWithLlm: async (messages) =>
+          isTauriEnvironment()
+            ? await completeChatOnce({
+                baseUrl: runtimeConfig.baseUrl,
+                backend: runtimeConfig.backend,
+                model: runtimeConfig.model,
+                temperature: 0.1,
+                contextWindow: runtimeConfig.contextWindow,
+                maxTokens: 900,
+                disableThinking: true,
+                messages,
+              })
+            : null,
+      });
+      if (nextCheckpoint) {
+        setCheckpoint(nextCheckpoint);
+        await persistActiveSession(turns, nextCheckpoint, activeSessionId, sessionCreatedAt);
+      }
+    } finally {
+      setIsCompacting(false);
+    }
+  };
+
+  const contextUsage = useMemo(
+    () =>
+      computeContextUsageMetrics({
+        systemPrompt: composeSystemPrompt(activePlaybooks, stack, memories),
+        turns,
+        checkpoint,
+        contextWindow: runtimeConfig.contextWindow,
+      }),
+    [activePlaybooks, stack, memories, turns, checkpoint, runtimeConfig.contextWindow],
+  );
 
   const handleStopStreaming = () => {
     const currentId = activeStreamIdRef.current;
@@ -444,6 +646,11 @@ export function App() {
           activePlaybooks={activePlaybooks}
           approvalMode={approvalMode}
           turns={turns}
+          checkpoint={checkpoint}
+          contextUsage={contextUsage}
+          isCompacting={isCompacting}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
           pendingApproval={pendingApproval}
           snapshots={snapshots}
           isStreaming={isStreaming}
@@ -456,10 +663,11 @@ export function App() {
           onSendMessage={(text) => void handleSendMessage(text)}
           onStopStreaming={handleStopStreaming}
           onRestoreSnapshot={(id) => void handleRestoreSnapshot(id)}
-          onClearConversation={() => {
-            setTurns([]);
-            setMood("idle");
-          }}
+          onClearConversation={handleNewSession}
+          onCompactContext={() => void handleManualCompact()}
+          onNewSession={handleNewSession}
+          onSelectSession={(sessionId) => void handleSelectSession(sessionId)}
+          onDeleteSession={(sessionId) => void handleDeleteSession(sessionId)}
         />
 
         <PreviewAndServerPane

@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
+  Archive,
   ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
+  Minimize2,
+  Plus,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -14,19 +16,23 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { ENGINEERING_PLAYBOOKS } from "../lib/playbooks";
 import type {
   ApprovalMode,
   ChatTurn,
+  ContextUsageMetrics,
+  ConversationCheckpoint,
   FileSnapshot,
   MascotMood,
   PendingApproval,
   PlaybookId,
   RuntimeConfig,
   RuntimeHealthReport,
+  SessionSummaryInfo,
   ToolCallRecord,
 } from "../types/studio";
-import { MacchiatoMascot, getMoodStatusLabel } from "./MacchiatoMascot";
+import { getMoodStatusLabel, MacchiatoMascot } from "./MacchiatoMascot";
 import { UnifiedDiffView } from "./UnifiedDiffView";
 
 interface ChatWorkspacePaneProps {
@@ -36,6 +42,11 @@ interface ChatWorkspacePaneProps {
   activePlaybooks: PlaybookId[];
   approvalMode: ApprovalMode;
   turns: ChatTurn[];
+  checkpoint: ConversationCheckpoint | null;
+  contextUsage: ContextUsageMetrics;
+  isCompacting: boolean;
+  sessions: SessionSummaryInfo[];
+  activeSessionId: string;
   pendingApproval: PendingApproval | null;
   snapshots: FileSnapshot[];
   isStreaming: boolean;
@@ -47,6 +58,10 @@ interface ChatWorkspacePaneProps {
   onStopStreaming: () => void;
   onRestoreSnapshot: (snapshotId: string) => void;
   onClearConversation: () => void;
+  onCompactContext: () => void;
+  onNewSession: () => void;
+  onSelectSession: (sessionId: string) => void;
+  onDeleteSession: (sessionId: string) => void;
 }
 
 const TOOL_STATUS_STYLES: Record<ToolCallRecord["status"], string> = {
@@ -235,6 +250,11 @@ export function ChatWorkspacePane({
   activePlaybooks,
   approvalMode,
   turns,
+  checkpoint,
+  contextUsage,
+  isCompacting,
+  sessions,
+  activeSessionId,
   pendingApproval,
   snapshots,
   isStreaming,
@@ -246,9 +266,14 @@ export function ChatWorkspacePane({
   onStopStreaming,
   onRestoreSnapshot,
   onClearConversation,
+  onCompactContext,
+  onNewSession,
+  onSelectSession,
+  onDeleteSession,
 }: ChatWorkspacePaneProps) {
   const [draft, setDraft] = useState("");
   const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
+  const [isCheckpointExpanded, setIsCheckpointExpanded] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -283,6 +308,13 @@ export function ChatWorkspacePane({
 
   const latestSnapshot = snapshots.length > 0 ? snapshots[0] : null;
   const isConnected = Boolean(runtimeHealth?.connected);
+  const isSavedActiveSession = sessions.some((session) => session.id === activeSessionId);
+  const usageToneClass =
+    contextUsage.percentUsed >= 80
+      ? "border-rose-400/35 bg-rose-500/15 text-rose-200"
+      : contextUsage.percentUsed >= 60
+        ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
+        : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200";
 
   return (
     <section className="flex h-full min-w-0 flex-1 flex-col bg-[#12100e]">
@@ -372,7 +404,106 @@ export function ChatWorkspacePane({
         })}
       </div>
 
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100/10 bg-[#14110f] px-4 py-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-500">
+            Session
+          </span>
+          <select
+            aria-label="Workspace sessions"
+            value={activeSessionId}
+            onChange={(event) => onSelectSession(event.target.value)}
+            disabled={isStreaming}
+            className="max-w-52 truncate rounded-lg border border-amber-100/10 bg-[#191512] px-2 py-1 text-[11px] text-amber-100 outline-none transition hover:border-amber-200/25 focus:border-amber-400/45 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {!isSavedActiveSession && (
+              <option value={activeSessionId}>Current session (unsaved)</option>
+            )}
+            {sessions.map((session) => (
+              <option key={session.id} value={session.id}>
+                {session.title} ({session.turnCount}t)
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={onNewSession}
+            disabled={isStreaming}
+            title="Start a new session"
+            className="flex items-center gap-1 rounded-lg border border-amber-100/10 bg-[#191512] px-2 py-1 text-[11px] font-medium text-stone-300 transition hover:border-amber-200/25 hover:text-amber-50 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Plus className="h-3 w-3" />
+            New
+          </button>
+
+          {isSavedActiveSession && !isStreaming && (
+            <button
+              type="button"
+              onClick={() => onDeleteSession(activeSessionId)}
+              title="Delete saved session"
+              aria-label="Delete saved session"
+              className="flex items-center rounded-lg border border-rose-400/20 bg-rose-500/10 p-1 text-rose-300 transition hover:bg-rose-500/20"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            title={`${contextUsage.activeTurnCount} active turns · ${contextUsage.compactedTurnCount} compacted turns`}
+            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${usageToneClass}`}
+          >
+            ~{(contextUsage.estimatedTokens / 1000).toFixed(1)}K /{" "}
+            {Math.round(contextUsage.contextWindow / 1024)}K ({contextUsage.percentUsed}%)
+          </span>
+
+          <button
+            type="button"
+            onClick={onCompactContext}
+            disabled={isStreaming || isCompacting || contextUsage.activeTurnCount <= 4}
+            title="Summarize older turns into a working context checkpoint"
+            className="flex items-center gap-1 rounded-lg border border-amber-100/10 bg-[#191512] px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:border-amber-300/30 hover:bg-[#211b17] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Minimize2 className="h-3 w-3 text-amber-300" />
+            {isCompacting ? "Compacting..." : "Compact"}
+          </button>
+        </div>
+      </div>
+
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+        {checkpoint && (
+          <div className="overflow-hidden rounded-xl border border-amber-300/25 bg-[#161311]">
+            <button
+              type="button"
+              onClick={() => setIsCheckpointExpanded((previous) => !previous)}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-amber-200/5"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                {isCheckpointExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                )}
+                <Archive className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                <span className="truncate text-xs font-semibold text-amber-100">
+                  Working Context Checkpoint
+                </span>
+              </div>
+              <span className="shrink-0 rounded-full border border-amber-300/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                {checkpoint.compactedTurnCount} compacted{" "}
+                {checkpoint.compactedTurnCount === 1 ? "turn" : "turns"}
+              </span>
+            </button>
+
+            {isCheckpointExpanded && (
+              <div className="border-t border-amber-100/10 bg-[#12100e] px-3.5 py-2.5">
+                <AssistantMessageBody content={checkpoint.summary} />
+              </div>
+            )}
+          </div>
+        )}
         {turns.length === 0 && (
           <div className="mx-auto mt-10 max-w-md rounded-2xl border border-amber-100/10 bg-[#161311] p-6 text-center">
             <div className="mb-3 flex justify-center">

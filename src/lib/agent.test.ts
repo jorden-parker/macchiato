@@ -1,13 +1,35 @@
-import { describe, expect, it } from "vitest";
-import type { ChatTurn, RuntimeConfig } from "../types/studio";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatTurn, ConversationCheckpoint, RuntimeConfig } from "../types/studio";
 import {
   buildVolatileTurnContext,
   compactWireMessagesIfNeeded,
   partitionToolExecutionBatches,
   READ_ONLY_TOOL_NAMES,
   resolveDisableThinkingForIteration,
+  runAgentConversationTurn,
 } from "./agent";
+import type { StreamChunkEvent, StreamFinishedEvent } from "./bridge";
 import { createRuntimeConfigFromProfile } from "./profiles";
+
+const bridgeMocks = vi.hoisted(() => ({
+  completeChatOnce: vi.fn(),
+  isTauriEnvironment: vi.fn(() => false),
+  listenToStreamChunks: vi.fn(),
+  listenToStreamFinished: vi.fn(),
+  streamChatCompletion: vi.fn(),
+}));
+
+vi.mock("./bridge", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./bridge")>();
+  return {
+    ...actual,
+    completeChatOnce: bridgeMocks.completeChatOnce,
+    isTauriEnvironment: bridgeMocks.isTauriEnvironment,
+    listenToStreamChunks: bridgeMocks.listenToStreamChunks,
+    listenToStreamFinished: bridgeMocks.listenToStreamFinished,
+    streamChatCompletion: bridgeMocks.streamChatCompletion,
+  };
+});
 
 function buildConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
   return {
@@ -256,5 +278,178 @@ describe("compactWireMessagesIfNeeded", () => {
     expect(compacted[8]).toEqual({ role: "tool", tool_call_id: "5", content: largeRecent5 });
     expect(compacted[9]).toEqual({ role: "tool", tool_call_id: "6", content: largeRecent6 });
     expect(compacted[10]).toEqual({ role: "tool", tool_call_id: "7", content: largeRecent7 });
+  });
+});
+
+describe("runAgentConversationTurn context & compaction integration", () => {
+  let chunkHandler: ((payload: StreamChunkEvent) => void) | null = null;
+  let finishHandler: ((payload: StreamFinishedEvent) => void) | null = null;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    chunkHandler = null;
+    finishHandler = null;
+    bridgeMocks.isTauriEnvironment.mockReturnValue(false);
+    bridgeMocks.listenToStreamChunks.mockImplementation(
+      async (handler: (payload: StreamChunkEvent) => void) => {
+        chunkHandler = handler;
+        return () => {
+          chunkHandler = null;
+        };
+      },
+    );
+    bridgeMocks.listenToStreamFinished.mockImplementation(
+      async (handler: (payload: StreamFinishedEvent) => void) => {
+        finishHandler = handler;
+        return () => {
+          finishHandler = null;
+        };
+      },
+    );
+    bridgeMocks.streamChatCompletion.mockImplementation(
+      async (request: { requestId: string; messages: Array<Record<string, unknown>> }) => {
+        chunkHandler?.({
+          requestId: request.requestId,
+          contentDelta: "Verified.",
+          toolCallDeltas: null,
+          finishReason: null,
+        });
+        finishHandler?.({
+          requestId: request.requestId,
+          cancelled: false,
+          error: null,
+        });
+      },
+    );
+  });
+
+  it("includes existing checkpoint messages and volatile working context without auto-compacting below threshold", async () => {
+    const checkpoint: ConversationCheckpoint = {
+      summary: "## Current Goal\n- Keep KV cache prefix stable",
+      compactedTurnCount: 4,
+      compactedThroughTurnId: "t-old",
+      updatedAt: "2026-12-06T00:00:00.000Z",
+    };
+    const onCheckpointUpdated = vi.fn();
+
+    const result = await runAgentConversationTurn({
+      history: [
+        buildTurn({
+          id: "t-old",
+          role: "user",
+          content: "Old turn already covered by checkpoint",
+        }),
+        buildTurn({
+          id: "t-new",
+          role: "user",
+          content: "Update the footer layout",
+        }),
+      ],
+      runtimeConfig: buildConfig({ contextWindow: 32768 }),
+      activePlaybooks: ["clean-code"],
+      projectStack: null,
+      approvalMode: "ask",
+      checkpoint,
+      activeFilePath: "src/App.tsx",
+      activeServerUrl: "http://localhost:5173",
+      callbacks: {
+        onAssistantUpdate: vi.fn(),
+        onMoodChange: vi.fn(),
+        onRequestApproval: vi.fn(async () => true),
+        onWorkspaceMutated: vi.fn(),
+        onOpenPreviewUrl: vi.fn(),
+        onStreamIdAssigned: vi.fn(),
+        onCheckpointUpdated,
+      },
+    });
+
+    expect(result.content).toBe("Verified.");
+    expect(onCheckpointUpdated).not.toHaveBeenCalled();
+    expect(bridgeMocks.completeChatOnce).not.toHaveBeenCalled();
+
+    const sentRequest = bridgeMocks.streamChatCompletion.mock.calls[0]?.[0] as {
+      messages: Array<Record<string, unknown>>;
+    };
+    expect(sentRequest.messages[0]?.role).toBe("system");
+    expect(String(sentRequest.messages[1]?.content)).toContain(
+      "[Working Context Checkpoint — summarizes earlier 4 turns]",
+    );
+    expect(String(sentRequest.messages[1]?.content)).toContain("Keep KV cache prefix stable");
+    expect(sentRequest.messages[2]?.role).toBe("assistant");
+    expect(sentRequest.messages).toHaveLength(4);
+    expect(String(sentRequest.messages[3]?.content)).toContain("Update the footer layout");
+    expect(String(sentRequest.messages[3]?.content)).toContain("[Working Context]");
+    expect(String(sentRequest.messages[3]?.content)).toContain("src/App.tsx");
+    expect(String(sentRequest.messages[3]?.content)).toContain("http://localhost:5173");
+  });
+
+  it("auto-compacts via completeChatOnce in Tauri when usage crosses threshold and forwards updated checkpoint", async () => {
+    bridgeMocks.isTauriEnvironment.mockReturnValue(true);
+    bridgeMocks.completeChatOnce.mockResolvedValue(
+      [
+        "## Current Goal",
+        "- Implement contextual memory compaction",
+        "## Decisions & Architecture",
+        "- Use KV-cache-friendly checkpoint pairs",
+        "## Files Read & Modified",
+        "- src/lib/agent.ts",
+      ].join("\n"),
+    );
+
+    const onCheckpointUpdated = vi.fn();
+    const longBody = "Details ".repeat(260);
+    const history: ChatTurn[] = [
+      buildTurn({ id: "t1", role: "user", content: `Task 1: ${longBody}` }),
+      buildTurn({ id: "t2", role: "assistant", content: `Done 1: ${longBody}` }),
+      buildTurn({ id: "t3", role: "user", content: `Task 2: ${longBody}` }),
+      buildTurn({ id: "t4", role: "assistant", content: `Done 2: ${longBody}` }),
+      buildTurn({ id: "t5", role: "user", content: "Recent question" }),
+      buildTurn({ id: "t6", role: "assistant", content: "Recent answer" }),
+      buildTurn({ id: "t7", role: "user", content: "Latest follow-up" }),
+    ];
+
+    await runAgentConversationTurn({
+      history,
+      runtimeConfig: buildConfig({ contextWindow: 1500 }),
+      activePlaybooks: ["clean-code"],
+      projectStack: null,
+      approvalMode: "ask",
+      checkpoint: null,
+      callbacks: {
+        onAssistantUpdate: vi.fn(),
+        onMoodChange: vi.fn(),
+        onRequestApproval: vi.fn(async () => true),
+        onWorkspaceMutated: vi.fn(),
+        onOpenPreviewUrl: vi.fn(),
+        onStreamIdAssigned: vi.fn(),
+        onCheckpointUpdated,
+      },
+    });
+
+    expect(bridgeMocks.completeChatOnce).toHaveBeenCalledTimes(1);
+    const compactRequest = bridgeMocks.completeChatOnce.mock.calls[0]?.[0] as {
+      temperature: number;
+      maxTokens: number;
+      disableThinking: boolean;
+    };
+    expect(compactRequest.temperature).toBe(0.1);
+    expect(compactRequest.maxTokens).toBe(900);
+    expect(compactRequest.disableThinking).toBe(true);
+
+    expect(onCheckpointUpdated).toHaveBeenCalledTimes(1);
+    const emittedCheckpoint = onCheckpointUpdated.mock.calls[0]?.[0] as ConversationCheckpoint;
+    expect(emittedCheckpoint.compactedTurnCount).toBe(3);
+    expect(emittedCheckpoint.compactedThroughTurnId).toBe("t3");
+    expect(emittedCheckpoint.summary).toContain("Implement contextual memory compaction");
+
+    const sentRequest = bridgeMocks.streamChatCompletion.mock.calls[0]?.[0] as {
+      messages: Array<Record<string, unknown>>;
+    };
+    expect(String(sentRequest.messages[1]?.content)).toContain(
+      "[Working Context Checkpoint — summarizes earlier 3 turns]",
+    );
+    expect(String(sentRequest.messages[1]?.content)).toContain(
+      "Implement contextual memory compaction",
+    );
   });
 });
