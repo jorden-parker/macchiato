@@ -30,6 +30,7 @@ interface ServerLogEntry {
 }
 
 interface PreviewAndServerPaneProps {
+  isOpen?: boolean;
   previewUrl: string;
   onChangePreviewUrl: (url: string) => void;
   stack: ProjectStackReport | null;
@@ -78,6 +79,7 @@ function formatScriptCommand(packageManager: string, scriptName: string): string
 }
 
 export function PreviewAndServerPane({
+  isOpen = true,
   previewUrl,
   onChangePreviewUrl,
   stack,
@@ -114,7 +116,7 @@ export function PreviewAndServerPane({
 
   const navigateNativePreview = useCallback(
     (targetUrl: string) => {
-      if (!inTauri) {
+      if (!inTauri || !isOpen) {
         return;
       }
       const container = viewportRef.current;
@@ -134,31 +136,35 @@ export function PreviewAndServerPane({
           setPreviewError(error instanceof Error ? error.message : String(error));
         });
     },
-    [inTauri, activeTab, isModalOpen],
+    [inTauri, isOpen, activeTab, isModalOpen],
   );
 
   useEffect(() => {
-    if (!inTauri || activeTab !== "browser" || isModalOpen) {
+    if (!inTauri || !isOpen || activeTab !== "browser" || isModalOpen) {
       return;
     }
     if (lastNavigatedUrlRef.current !== normalizedPropUrl) {
       navigateNativePreview(normalizedPropUrl);
     }
-  }, [inTauri, activeTab, isModalOpen, normalizedPropUrl, navigateNativePreview]);
+  }, [inTauri, isOpen, activeTab, isModalOpen, normalizedPropUrl, navigateNativePreview]);
 
   useEffect(() => {
     if (!inTauri) {
       return;
     }
+    if (!isOpen || activeTab !== "browser" || isModalOpen) {
+      void updatePreviewBounds(0, 0, 0, 0, false).catch(() => undefined);
+      return;
+    }
     const container = viewportRef.current;
     if (!container) {
+      void updatePreviewBounds(0, 0, 0, 0, false).catch(() => undefined);
       return;
     }
 
     const syncBounds = () => {
       const rect = container.getBoundingClientRect();
-      const visible =
-        activeTab === "browser" && !isModalOpen && rect.width >= 100 && rect.height >= 100;
+      const visible = rect.width >= 100 && rect.height >= 100;
       void updatePreviewBounds(rect.left, rect.top, rect.width, rect.height, visible).catch(
         () => undefined,
       );
@@ -173,13 +179,14 @@ export function PreviewAndServerPane({
       observer.disconnect();
       window.removeEventListener("resize", syncBounds);
     };
-  }, [inTauri, activeTab, isModalOpen]);
+  }, [inTauri, isOpen, activeTab, isModalOpen]);
 
   useEffect(() => {
     if (!inTauri) {
       return;
     }
     return () => {
+      void updatePreviewBounds(0, 0, 0, 0, false).catch(() => undefined);
       void closePreviewBrowser().catch(() => undefined);
     };
   }, [inTauri]);
@@ -230,7 +237,13 @@ export function PreviewAndServerPane({
   const scriptNames = stack ? sortScriptNames(stack.scripts) : [];
 
   return (
-    <aside className="flex h-full w-[440px] shrink-0 flex-col border-l border-amber-100/10 bg-[#161311] xl:w-[520px]">
+    <aside
+      className={
+        isOpen
+          ? "flex h-full w-[440px] shrink-0 flex-col border-l border-amber-100/10 bg-[#161311] xl:w-[520px]"
+          : "hidden"
+      }
+    >
       <div className="flex items-center justify-between border-b border-amber-100/10 px-3 py-2">
         <div className="flex items-center gap-1 rounded-xl border border-amber-100/10 bg-[#12100e] p-1">
           <button

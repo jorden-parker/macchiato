@@ -1,3 +1,4 @@
+import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatWorkspacePane } from "./components/ChatWorkspacePane";
 import { FileTreeSidebar } from "./components/FileTreeSidebar";
@@ -52,6 +53,8 @@ export function App() {
   const [runtimeHealth, setRuntimeHealth] = useState<RuntimeHealthReport | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true);
+  const [isRightPaneOpen, setIsRightPaneOpen] = useState(true);
 
   const [stack, setStack] = useState<ProjectStackReport | null>(null);
   const [fileTree, setFileTree] = useState<FileTreeEntry[]>([]);
@@ -106,6 +109,28 @@ export function App() {
   useEffect(() => {
     void refreshRuntimeHealth(initialBaseUrlRef.current);
   }, [refreshRuntimeHealth]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey) {
+        return;
+      }
+      if (event.key.toLowerCase() !== "b") {
+        return;
+      }
+      event.preventDefault();
+      if (event.shiftKey) {
+        setIsRightPaneOpen((previous) => !previous);
+      } else {
+        setIsLeftSidebarOpen((previous) => !previous);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauriEnvironment()) {
@@ -253,6 +278,7 @@ export function App() {
           },
           onOpenPreviewUrl: (url) => {
             setPreviewUrl(url);
+            setIsRightPaneOpen(true);
           },
           onStreamIdAssigned: (requestId) => {
             activeStreamIdRef.current = requestId;
@@ -315,12 +341,43 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#12100e] text-[#f5efe8]">
-      <div className="flex h-8 shrink-0 items-center justify-center border-b border-amber-100/10 bg-[#14110f] text-[11px] font-medium tracking-wide text-amber-200/75 select-none">
-        Macchiato — Local Full-Stack AI Studio
+      <div className="flex h-8 shrink-0 items-center justify-between border-b border-amber-100/10 bg-[#14110f] px-2.5 text-[11px] font-medium tracking-wide text-amber-200/75 select-none">
+        <button
+          type="button"
+          onClick={() => setIsLeftSidebarOpen((previous) => !previous)}
+          title="Toggle workspace sidebar (⌘B)"
+          aria-label="Toggle workspace sidebar (⌘B)"
+          aria-pressed={isLeftSidebarOpen}
+          className="rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
+        >
+          {isLeftSidebarOpen ? (
+            <PanelLeftClose className="h-4 w-4" />
+          ) : (
+            <PanelLeftOpen className="h-4 w-4" />
+          )}
+        </button>
+
+        <span>Macchiato — Local Full-Stack AI Studio</span>
+
+        <button
+          type="button"
+          onClick={() => setIsRightPaneOpen((previous) => !previous)}
+          title="Toggle preview pane (⌘⇧B)"
+          aria-label="Toggle preview pane (⌘⇧B)"
+          aria-pressed={isRightPaneOpen}
+          className="rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
+        >
+          {isRightPaneOpen ? (
+            <PanelRightClose className="h-4 w-4" />
+          ) : (
+            <PanelRightOpen className="h-4 w-4" />
+          )}
+        </button>
       </div>
 
       <main className="flex min-h-0 flex-1 overflow-hidden">
         <FileTreeSidebar
+          isOpen={isLeftSidebarOpen}
           stack={stack}
           fileTree={fileTree}
           selectedFilePath={selectedFilePath}
@@ -360,6 +417,7 @@ export function App() {
         />
 
         <PreviewAndServerPane
+          isOpen={isRightPaneOpen}
           previewUrl={previewUrl}
           onChangePreviewUrl={setPreviewUrl}
           stack={stack}

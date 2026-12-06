@@ -11,6 +11,7 @@ import {
 import type { FileTreeEntry, ProjectStackReport } from "../types/studio";
 
 interface FileTreeSidebarProps {
+  isOpen?: boolean;
   stack: ProjectStackReport | null;
   fileTree: FileTreeEntry[];
   selectedFilePath: string | null;
@@ -22,6 +23,7 @@ interface FileTreeSidebarProps {
 }
 
 export function FileTreeSidebar({
+  isOpen = true,
   stack,
   fileTree,
   selectedFilePath,
@@ -55,7 +57,13 @@ export function FileTreeSidebar({
     : [];
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-amber-100/10 bg-[#161311]">
+    <aside
+      className={
+        isOpen
+          ? "flex h-full w-64 shrink-0 flex-col border-r border-amber-100/10 bg-[#161311]"
+          : "hidden"
+      }
+    >
       <div className="flex items-center justify-between border-b border-amber-100/10 px-3 py-2.5">
         <div className="min-w-0">
           <div className="truncate text-xs font-semibold tracking-wide text-amber-100">
