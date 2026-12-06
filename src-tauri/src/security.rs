@@ -1,5 +1,7 @@
+use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::OnceLock;
 use url::Url;
 
 const SENSITIVE_EXACT_FILENAMES: &[&str] = &[
@@ -19,7 +21,7 @@ const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "keystore", 
 const HARD_BLOCKED_COMMAND_PATTERNS: &[&str] = &[
     "rm -rf /",
     "rm -rf ~",
-    "rm -rf $HOME",
+    "rm -rf $home",
     "sudo ",
     "mkfs.",
     "dd if=",
@@ -195,23 +197,61 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     )
 }
 
+static SECRET_PATTERN_SET: OnceLock<RegexSet> = OnceLock::new();
+
+pub fn contains_secret_pattern(text: &str) -> bool {
+    let patterns = SECRET_PATTERN_SET.get_or_init(|| {
+        RegexSet::new([
+            r"\bsk-[A-Za-z0-9_-]{16,}",
+            r"\bghp_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_",
+            r"\bAKIA[0-9A-Z]{16}",
+            r"BEGIN [A-Z ]*PRIVATE KEY",
+            r#"(?i)(api[_-]?key|password|passwd|secret|access[_-]?token)\s*[:=]\s*['"]?[^\s'"]{8,}"#,
+        ])
+        .expect("valid secret detection patterns")
+    });
+    patterns.is_match(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn blocks_remote_llm_urls() {
-        assert!(validate_local_runtime_url("http://localhost:11434/v1").is_ok());
+    fn validates_local_runtime_urls() {
+        assert_eq!(
+            validate_local_runtime_url("http://localhost:11434/v1/").unwrap(),
+            "http://localhost:11434/v1"
+        );
         assert!(validate_local_runtime_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(validate_local_runtime_url("http://[::1]:1234/v1").is_ok());
         assert!(validate_local_runtime_url("https://api.openai.com/v1").is_err());
+        assert!(validate_local_runtime_url("ftp://localhost:11434/v1").is_err());
+        assert!(validate_local_runtime_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn validates_local_preview_urls() {
+        assert!(validate_local_preview_url("http://localhost:3000").is_ok());
+        assert!(validate_local_preview_url("https://127.0.0.1:5173/app").is_ok());
+        assert!(validate_local_preview_url("http://[::1]:4173").is_ok());
+        assert!(validate_local_preview_url("https://example.com").is_err());
+        assert!(validate_local_preview_url("file:///etc/passwd").is_err());
     }
 
     #[test]
     fn blocks_sensitive_files_while_allowing_env_example() {
         assert!(assert_file_access_allowed(".env").is_err());
         assert!(assert_file_access_allowed(".env.local").is_err());
+        assert!(assert_file_access_allowed(".env.production").is_err());
+        assert!(assert_file_access_allowed("config/credentials.json").is_err());
+        assert!(assert_file_access_allowed("deploy/secrets.yaml").is_err());
         assert!(assert_file_access_allowed("certs/private.pem").is_err());
+        assert!(assert_file_access_allowed("keys/id_ed25519").is_err());
         assert!(assert_file_access_allowed(".env.example").is_ok());
+        assert!(assert_file_access_allowed(".env.sample").is_ok());
+        assert!(assert_file_access_allowed(".env.template").is_ok());
         assert!(assert_file_access_allowed("src/App.tsx").is_ok());
     }
 
@@ -219,6 +259,10 @@ mod tests {
     fn classifies_shell_command_risks() {
         assert_eq!(
             assess_shell_command("pnpm test").risk_level,
+            CommandRiskLevel::Safe
+        );
+        assert_eq!(
+            assess_shell_command("cargo test --offline").risk_level,
             CommandRiskLevel::Safe
         );
         assert_eq!(
@@ -230,8 +274,47 @@ mod tests {
             CommandRiskLevel::Blocked
         );
         assert_eq!(
+            assess_shell_command("rm -rf $HOME").risk_level,
+            CommandRiskLevel::Blocked
+        );
+        assert_eq!(
+            assess_shell_command("rm -rf $home/projects").risk_level,
+            CommandRiskLevel::Blocked
+        );
+        assert_eq!(
+            assess_shell_command("git push --force origin main").risk_level,
+            CommandRiskLevel::Blocked
+        );
+        assert_eq!(
             assess_shell_command("git push origin main").risk_level,
             CommandRiskLevel::RequiresExplicitApproval
         );
+        assert_eq!(
+            assess_shell_command("curl http://localhost:3000").risk_level,
+            CommandRiskLevel::RequiresExplicitApproval
+        );
+    }
+
+    #[test]
+    fn detects_secret_patterns() {
+        assert!(contains_secret_pattern("token is sk-1234567890abcdef1234"));
+        assert!(contains_secret_pattern("sk-proj-1234567890abcdef"));
+        assert!(contains_secret_pattern("ghp_1234567890abcdefghij"));
+        assert!(contains_secret_pattern("github_pat_11ABCDEFG"));
+        assert!(contains_secret_pattern("aws AKIAIOSFODNN7EXAMPLE"));
+        assert!(contains_secret_pattern("-----BEGIN RSA PRIVATE KEY-----"));
+        assert!(contains_secret_pattern("-----BEGIN PRIVATE KEY-----"));
+        assert!(contains_secret_pattern("api_key = \"super_secret_123\""));
+        assert!(contains_secret_pattern("PASSWORD=mysecretpass"));
+        assert!(contains_secret_pattern("access-token: 'token_value_99'"));
+
+        assert!(!contains_secret_pattern(
+            "Always run pnpm test before commit"
+        ));
+        assert!(!contains_secret_pattern("Use Tailwind v4 CSS variables"));
+        assert!(!contains_secret_pattern("task-implementation-notes"));
+        assert!(!contains_secret_pattern(
+            "The password input uses aria-label"
+        ));
     }
 }

@@ -8,8 +8,10 @@ import { runAgentConversationTurn } from "./lib/agent";
 import {
   cancelChatStream,
   checkLocalRuntime,
+  deleteMemory,
   isTauriEnvironment,
   listEditSnapshots,
+  listMemories,
   listWorkspaceTree,
   listenToDevServerExits,
   listenToDevServerLogs,
@@ -17,17 +19,21 @@ import {
   pickWorkspaceFolder,
   readWorkspaceFile,
   restoreEditSnapshot,
+  saveMemory,
   setWorkspacePath,
   startDevServer,
   stopDevServer,
 } from "./lib/bridge";
-import { createRuntimeConfigFromProfile } from "./lib/profiles";
+import { createRuntimeConfigFromProfile, normalizeRuntimeConfig } from "./lib/profiles";
 import type {
   ApprovalMode,
   ChatTurn,
   FileSnapshot,
   FileTreeEntry,
   MascotMood,
+  MemoryCategory,
+  MemoryScope,
+  MemorySnapshot,
   PendingApproval,
   PlaybookId,
   ProjectStackReport,
@@ -42,7 +48,7 @@ function loadInitialRuntimeConfig(): RuntimeConfig {
   try {
     const saved = localStorage.getItem(STORAGE_KEY_CONFIG);
     if (saved) {
-      return JSON.parse(saved) as RuntimeConfig;
+      return normalizeRuntimeConfig(JSON.parse(saved) as Partial<RuntimeConfig>);
     }
   } catch {}
   return createRuntimeConfigFromProfile("m4-pro-48gb");
@@ -71,6 +77,7 @@ export function App() {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
+  const [memories, setMemories] = useState<MemorySnapshot | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const activeStreamIdRef = useRef<string | null>(null);
 
@@ -105,10 +112,21 @@ export function App() {
     } catch {}
   }, [runtimeConfig]);
 
+  const refreshMemories = useCallback(async () => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    try {
+      const snapshot = await listMemories();
+      setMemories(snapshot);
+    } catch {}
+  }, []);
+
   const initialBaseUrlRef = useRef(runtimeConfig.baseUrl);
   useEffect(() => {
     void refreshRuntimeHealth(initialBaseUrlRef.current);
-  }, [refreshRuntimeHealth]);
+    void refreshMemories();
+  }, [refreshMemories, refreshRuntimeHealth]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -196,8 +214,30 @@ export function App() {
     }
     setSelectedFilePath(null);
     setSelectedFileContent(null);
-    await refreshWorkspace();
+    await Promise.all([refreshWorkspace(), refreshMemories()]);
   };
+
+  const handleSaveMemory = useCallback(
+    async (scope: MemoryScope, category: MemoryCategory, content: string, tags: string[]) => {
+      if (!isTauriEnvironment()) {
+        return;
+      }
+      await saveMemory(scope, category, content, tags);
+      await refreshMemories();
+    },
+    [refreshMemories],
+  );
+
+  const handleDeleteMemory = useCallback(
+    async (id: string, scope: MemoryScope) => {
+      if (!isTauriEnvironment()) {
+        return;
+      }
+      await deleteMemory(id, scope);
+      await refreshMemories();
+    },
+    [refreshMemories],
+  );
 
   const handleSelectFile = async (relativePath: string) => {
     try {
@@ -263,6 +303,9 @@ export function App() {
         activePlaybooks,
         projectStack: stack,
         approvalMode,
+        memories,
+        activeFilePath: selectedFilePath,
+        activeServerUrl: runningServers.find((server) => server.detectedUrl)?.detectedUrl ?? null,
         callbacks: {
           onAssistantUpdate: (content, toolCalls) => {
             setTurns((previous) =>
@@ -275,6 +318,9 @@ export function App() {
           onRequestApproval: handleRequestApproval,
           onWorkspaceMutated: () => {
             void refreshWorkspace();
+          },
+          onMemoriesMutated: () => {
+            void refreshMemories();
           },
           onOpenPreviewUrl: (url) => {
             setPreviewUrl(url);
@@ -435,8 +481,12 @@ export function App() {
         runtimeConfig={runtimeConfig}
         runtimeHealth={runtimeHealth}
         isCheckingHealth={isCheckingHealth}
+        memories={memories}
+        hasWorkspace={Boolean(stack)}
         onChangeConfig={setRuntimeConfig}
         onRefreshHealth={(url) => void refreshRuntimeHealth(url ?? runtimeConfig.baseUrl)}
+        onSaveMemory={handleSaveMemory}
+        onDeleteMemory={handleDeleteMemory}
         onClose={() => setIsSettingsOpen(false)}
       />
     </div>

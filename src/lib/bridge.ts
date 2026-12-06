@@ -6,10 +6,16 @@ import type {
   CommandSafetyAssessment,
   EditApplyResult,
   EditDiffPreview,
+  FileEditOperation,
   FileSnapshot,
   FileTreeEntry,
+  MemoryCategory,
+  MemoryEntry,
+  MemoryScope,
+  MemorySnapshot,
   ProjectStackReport,
   RunningServerInfo,
+  RuntimeBackend,
   RuntimeHealthReport,
 } from "../types/studio";
 
@@ -72,6 +78,18 @@ export function listWorkspaceTree(maxDepth = 5): Promise<FileTreeEntry[]> {
   return invoke<FileTreeEntry[]>("list_workspace_tree", { maxDepth });
 }
 
+export function getWorkspaceRepoMap(): Promise<string> {
+  return invoke<string>("get_workspace_repo_map");
+}
+
+export function findWorkspaceFiles(pattern: string, maxResults?: number): Promise<string[]> {
+  return invoke<string[]>("find_workspace_files", { pattern, maxResults });
+}
+
+export function lookupPackageApi(packageName: string, symbolQuery?: string): Promise<string> {
+  return invoke<string>("lookup_package_api", { packageName, symbolQuery });
+}
+
 export function readWorkspaceFile(
   relativePath: string,
   startLine?: number,
@@ -125,6 +143,24 @@ export function applyWorkspaceEdit(
   });
 }
 
+export function previewWorkspaceMultiEdit(
+  relativePath: string,
+  edits: FileEditOperation[],
+): Promise<EditDiffPreview> {
+  return invoke<EditDiffPreview>("preview_workspace_multi_edit", { relativePath, edits });
+}
+
+export function applyWorkspaceMultiEdit(
+  relativePath: string,
+  edits: FileEditOperation[],
+): Promise<EditApplyResult> {
+  return invoke<EditApplyResult>("apply_workspace_multi_edit", { relativePath, edits });
+}
+
+export function runQuickDiagnostics(relativePaths: string[]): Promise<string> {
+  return invoke<string>("run_quick_diagnostics", { relativePaths });
+}
+
 export function writeWorkspaceFile(
   relativePath: string,
   content: string,
@@ -158,6 +194,7 @@ export function checkLocalRuntime(baseUrl: string): Promise<RuntimeHealthReport>
 export function streamChatCompletion(request: {
   requestId: string;
   baseUrl: string;
+  backend?: RuntimeBackend;
   model: string;
   temperature: number;
   contextWindow: number;
@@ -179,6 +216,31 @@ export function startDevServer(command: string): Promise<RunningServerInfo> {
 
 export function stopDevServer(serverId: string): Promise<void> {
   return invoke<void>("stop_dev_server", { serverId });
+}
+
+export function getDevServerLogs(serverId?: string, maxLines?: number): Promise<string> {
+  return invoke<string>("get_dev_server_logs", { serverId, maxLines });
+}
+
+export function listMemories(): Promise<MemorySnapshot> {
+  return invoke<MemorySnapshot>("list_memories");
+}
+
+export function saveMemory(
+  scope: MemoryScope,
+  category: MemoryCategory,
+  content: string,
+  tags?: string[],
+): Promise<MemoryEntry> {
+  return invoke<MemoryEntry>("save_memory", { scope, category, content, tags });
+}
+
+export function deleteMemory(id: string, scope: MemoryScope): Promise<boolean> {
+  return invoke<boolean>("delete_memory", { id, scope });
+}
+
+export function searchMemories(query: string): Promise<MemoryEntry[]> {
+  return invoke<MemoryEntry[]>("search_memories", { query });
 }
 
 export function openPreviewBrowser(

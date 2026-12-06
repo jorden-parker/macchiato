@@ -1,5 +1,4 @@
 use futures_util::StreamExt;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -22,6 +21,8 @@ pub struct RuntimeHealthReport {
 pub struct ChatStreamRequest {
     pub request_id: String,
     pub base_url: String,
+    #[serde(default)]
+    pub backend: Option<String>,
     pub model: String,
     pub temperature: f32,
     pub context_window: u32,
@@ -48,23 +49,92 @@ struct StreamFinishedPayload {
     error: Option<String>,
 }
 
+fn resolve_backend(request: &ChatStreamRequest) -> &'static str {
+    let normalized = request
+        .backend
+        .as_deref()
+        .map(|value| value.trim().to_lowercase());
+    match normalized.as_deref() {
+        Some("ollama") => "ollama",
+        Some("mlx") => "mlx",
+        Some("llama_cpp") => "llama_cpp",
+        Some("openai_compatible") => "openai_compatible",
+        _ => {
+            if request.base_url.contains(":11434") {
+                "ollama"
+            } else {
+                "openai_compatible"
+            }
+        }
+    }
+}
+
+pub fn build_chat_completion_payload(request: &ChatStreamRequest) -> Value {
+    let backend = resolve_backend(request);
+
+    let mut payload = json!({
+        "model": request.model,
+        "messages": request.messages,
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+        "stream": true,
+    });
+
+    if !request.tools.is_empty() {
+        payload["tools"] = Value::Array(request.tools.clone());
+        payload["tool_choice"] = Value::String("auto".to_string());
+    }
+
+    match backend {
+        "ollama" => {
+            payload["options"] = json!({
+                "num_ctx": request.context_window,
+            });
+            payload["keep_alive"] = Value::String("30m".to_string());
+            if request.disable_thinking {
+                payload["think"] = Value::Bool(false);
+            }
+        }
+        "mlx" => {
+            if request.disable_thinking {
+                payload["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                });
+            }
+        }
+        "llama_cpp" => {
+            payload["cache_prompt"] = Value::Bool(true);
+            if request.disable_thinking {
+                payload["chat_template_kwargs"] = json!({
+                    "enable_thinking": false,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    payload
+}
+
 #[tauri::command]
-pub async fn check_local_runtime(base_url: String) -> RuntimeHealthReport {
+pub async fn check_local_runtime(
+    base_url: String,
+    state: State<'_, AppState>,
+) -> Result<RuntimeHealthReport, String> {
     let normalized = match validate_local_runtime_url(&base_url) {
         Ok(valid) => valid,
         Err(reason) => {
-            return RuntimeHealthReport {
+            return Ok(RuntimeHealthReport {
                 connected: false,
                 base_url,
                 models: Vec::new(),
                 error: Some(reason),
-            };
+            });
         }
     };
-    let client = Client::new();
     let models_url = format!("{}/models", normalized);
 
-    match client.get(&models_url).send().await {
+    let report = match state.http_client.get(&models_url).send().await {
         Ok(response) if response.status().is_success() => match response.json::<Value>().await {
             Ok(body) => {
                 let models = body
@@ -105,7 +175,9 @@ pub async fn check_local_runtime(base_url: String) -> RuntimeHealthReport {
             models: Vec::new(),
             error: Some(format!("Could not reach local runtime: {}", err)),
         },
-    }
+    };
+
+    Ok(report)
 }
 
 #[tauri::command]
@@ -125,27 +197,14 @@ pub async fn stream_chat_completion(
     }
 
     let endpoint = format!("{}/chat/completions", validated_base_url);
-    let mut payload = json!({
-        "model": request.model,
-        "messages": request.messages,
-        "temperature": request.temperature,
-        "max_tokens": request.max_tokens,
-        "stream": true,
-        "options": {
-            "num_ctx": request.context_window
-        }
-    });
+    let payload = build_chat_completion_payload(&request);
 
-    if !request.tools.is_empty() {
-        payload["tools"] = Value::Array(request.tools.clone());
-        payload["tool_choice"] = Value::String("auto".to_string());
-    }
-    if request.disable_thinking {
-        payload["think"] = Value::Bool(false);
-    }
-
-    let client = Client::new();
-    let response_result = client.post(&endpoint).json(&payload).send().await;
+    let response_result = state
+        .http_client
+        .post(&endpoint)
+        .json(&payload)
+        .send()
+        .await;
 
     let response = match response_result {
         Ok(resp) if resp.status().is_success() => resp,
@@ -284,5 +343,97 @@ fn emit_parsed_sse_chunk(app: &AppHandle, request_id: &str, parsed: &Value) {
 fn cleanup_stream(state: &State<'_, AppState>, request_id: &str) {
     if let Ok(mut streams) = state.active_streams.lock() {
         streams.remove(request_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_request(
+        base_url: &str,
+        backend: Option<&str>,
+        disable_thinking: bool,
+    ) -> ChatStreamRequest {
+        ChatStreamRequest {
+            request_id: "req-1".to_string(),
+            base_url: base_url.to_string(),
+            backend: backend.map(String::from),
+            model: "qwen3-coder".to_string(),
+            temperature: 0.2,
+            context_window: 32768,
+            max_tokens: 4096,
+            disable_thinking,
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            tools: vec![json!({"type": "function", "function": {"name": "read_file"}})],
+        }
+    }
+
+    #[test]
+    fn builds_ollama_payload_explicit_and_inferred() {
+        let explicit = sample_request("http://127.0.0.1:9000/v1", Some("ollama"), true);
+        let payload = build_chat_completion_payload(&explicit);
+        assert_eq!(payload["options"]["num_ctx"], json!(32768));
+        assert_eq!(payload["keep_alive"], json!("30m"));
+        assert_eq!(payload["think"], json!(false));
+        assert_eq!(payload["tool_choice"], json!("auto"));
+        assert!(payload.get("cache_prompt").is_none());
+        assert!(payload.get("chat_template_kwargs").is_none());
+
+        let inferred = sample_request("http://localhost:11434/v1", None, false);
+        let inferred_payload = build_chat_completion_payload(&inferred);
+        assert_eq!(inferred_payload["options"]["num_ctx"], json!(32768));
+        assert_eq!(inferred_payload["keep_alive"], json!("30m"));
+        assert!(inferred_payload.get("think").is_none());
+    }
+
+    #[test]
+    fn builds_mlx_payload() {
+        let mut req = sample_request("http://localhost:8080/v1", Some("mlx"), true);
+        let payload = build_chat_completion_payload(&req);
+        assert_eq!(
+            payload["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert!(payload.get("options").is_none());
+        assert!(payload.get("think").is_none());
+        assert!(payload.get("cache_prompt").is_none());
+
+        req.disable_thinking = false;
+        let payload_no_disable = build_chat_completion_payload(&req);
+        assert!(payload_no_disable.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn builds_llama_cpp_payload() {
+        let req = sample_request("http://localhost:8080/v1", Some("llama_cpp"), true);
+        let payload = build_chat_completion_payload(&req);
+        assert_eq!(payload["cache_prompt"], json!(true));
+        assert_eq!(
+            payload["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert!(payload.get("options").is_none());
+    }
+
+    #[test]
+    fn builds_openai_compatible_payload_explicit_and_inferred() {
+        let mut req = sample_request("http://localhost:1234/v1", None, true);
+        req.tools.clear();
+        let payload = build_chat_completion_payload(&req);
+        assert_eq!(payload["model"], json!("qwen3-coder"));
+        assert_eq!(payload["stream"], json!(true));
+        assert!(payload.get("tools").is_none());
+        assert!(payload.get("tool_choice").is_none());
+        assert!(payload.get("options").is_none());
+        assert!(payload.get("keep_alive").is_none());
+        assert!(payload.get("think").is_none());
+        assert!(payload.get("cache_prompt").is_none());
+        assert!(payload.get("chat_template_kwargs").is_none());
+
+        let explicit = sample_request("http://localhost:11434/v1", Some("openai_compatible"), true);
+        let explicit_payload = build_chat_completion_payload(&explicit);
+        assert!(explicit_payload.get("options").is_none());
+        assert!(explicit_payload.get("think").is_none());
     }
 }

@@ -1,4 +1,11 @@
-import type { HardwareProfile, RuntimeConfig } from "../types/studio";
+import type { HardwareProfile, RuntimeBackend, RuntimeConfig } from "../types/studio";
+
+const VALID_BACKENDS: ReadonlySet<RuntimeBackend> = new Set([
+  "ollama",
+  "mlx",
+  "llama_cpp",
+  "openai_compatible",
+]);
 
 export const HARDWARE_PROFILES: HardwareProfile[] = [
   {
@@ -11,6 +18,9 @@ export const HARDWARE_PROFILES: HardwareProfile[] = [
     maxTokens: 4096,
     temperature: 0.2,
     disableThinking: true,
+    backend: "ollama",
+    adaptiveThinking: false,
+    autoDiagnostics: true,
   },
   {
     id: "m1-16gb",
@@ -22,6 +32,9 @@ export const HARDWARE_PROFILES: HardwareProfile[] = [
     maxTokens: 2048,
     temperature: 0.2,
     disableThinking: true,
+    backend: "ollama",
+    adaptiveThinking: false,
+    autoDiagnostics: true,
   },
   {
     id: "mlx-local-server",
@@ -33,6 +46,9 @@ export const HARDWARE_PROFILES: HardwareProfile[] = [
     maxTokens: 4096,
     temperature: 0.2,
     disableThinking: true,
+    backend: "mlx",
+    adaptiveThinking: false,
+    autoDiagnostics: true,
   },
   {
     id: "llama-cpp-server",
@@ -44,8 +60,51 @@ export const HARDWARE_PROFILES: HardwareProfile[] = [
     maxTokens: 4096,
     temperature: 0.2,
     disableThinking: true,
+    backend: "llama_cpp",
+    adaptiveThinking: false,
+    autoDiagnostics: true,
   },
 ];
+
+function isLocalhostUrl(url: string): boolean {
+  return url.includes("localhost") || url.includes("127.0.0.1") || url.includes("[::1]");
+}
+
+export function inferBackendFromConfig(profileId: string, baseUrl: string): RuntimeBackend {
+  const normalizedProfile = profileId.trim().toLowerCase();
+  const normalizedUrl = baseUrl.trim().toLowerCase();
+
+  if (normalizedUrl.includes(":11434") || normalizedUrl.includes("ollama")) {
+    return "ollama";
+  }
+  if (normalizedUrl.includes("llama")) {
+    return "llama_cpp";
+  }
+  if (normalizedUrl.includes("mlx")) {
+    return "mlx";
+  }
+
+  const matched = HARDWARE_PROFILES.find(
+    (profile) => profile.id.toLowerCase() === normalizedProfile,
+  );
+  if (matched) {
+    if (!normalizedUrl || normalizedUrl === matched.baseUrl.toLowerCase()) {
+      return matched.backend;
+    }
+    if (matched.backend !== "ollama" && isLocalhostUrl(normalizedUrl)) {
+      return matched.backend;
+    }
+  }
+
+  if (normalizedProfile.includes("mlx") && (!normalizedUrl || isLocalhostUrl(normalizedUrl))) {
+    return "mlx";
+  }
+  if (normalizedProfile.includes("llama") && (!normalizedUrl || isLocalhostUrl(normalizedUrl))) {
+    return "llama_cpp";
+  }
+
+  return "openai_compatible";
+}
 
 export function createRuntimeConfigFromProfile(profileId: string): RuntimeConfig {
   const matched =
@@ -58,5 +117,78 @@ export function createRuntimeConfigFromProfile(profileId: string): RuntimeConfig
     maxTokens: matched.maxTokens,
     temperature: matched.temperature,
     disableThinking: matched.disableThinking,
+    backend: matched.backend,
+    adaptiveThinking: matched.adaptiveThinking,
+    autoDiagnostics: matched.autoDiagnostics,
+  };
+}
+
+export function normalizeRuntimeConfig(
+  raw: Partial<RuntimeConfig> | null | undefined,
+): RuntimeConfig {
+  const requestedProfileId =
+    typeof raw?.profileId === "string" && raw.profileId.trim().length > 0
+      ? raw.profileId.trim()
+      : HARDWARE_PROFILES[0].id;
+  const baseDefaults = createRuntimeConfigFromProfile(requestedProfileId);
+
+  if (!raw) {
+    return baseDefaults;
+  }
+
+  const baseUrl =
+    typeof raw.baseUrl === "string" && raw.baseUrl.trim().length > 0
+      ? raw.baseUrl.trim()
+      : baseDefaults.baseUrl;
+
+  const model =
+    typeof raw.model === "string" && raw.model.trim().length > 0
+      ? raw.model.trim()
+      : baseDefaults.model;
+
+  const contextWindow =
+    typeof raw.contextWindow === "number" &&
+    Number.isFinite(raw.contextWindow) &&
+    raw.contextWindow > 0
+      ? raw.contextWindow
+      : baseDefaults.contextWindow;
+
+  const maxTokens =
+    typeof raw.maxTokens === "number" && Number.isFinite(raw.maxTokens) && raw.maxTokens > 0
+      ? raw.maxTokens
+      : baseDefaults.maxTokens;
+
+  const temperature =
+    typeof raw.temperature === "number" && Number.isFinite(raw.temperature) && raw.temperature >= 0
+      ? raw.temperature
+      : baseDefaults.temperature;
+
+  const disableThinking =
+    typeof raw.disableThinking === "boolean" ? raw.disableThinking : baseDefaults.disableThinking;
+
+  const adaptiveThinking =
+    typeof raw.adaptiveThinking === "boolean"
+      ? raw.adaptiveThinking
+      : baseDefaults.adaptiveThinking;
+
+  const autoDiagnostics =
+    typeof raw.autoDiagnostics === "boolean" ? raw.autoDiagnostics : baseDefaults.autoDiagnostics;
+
+  const backend =
+    raw.backend && VALID_BACKENDS.has(raw.backend)
+      ? raw.backend
+      : inferBackendFromConfig(requestedProfileId, baseUrl);
+
+  return {
+    profileId: baseDefaults.profileId,
+    baseUrl,
+    model,
+    contextWindow,
+    maxTokens,
+    temperature,
+    disableThinking,
+    backend,
+    adaptiveThinking,
+    autoDiagnostics,
   };
 }

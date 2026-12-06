@@ -6,6 +6,24 @@ export type PlaybookId = "clean-code" | "tdd" | "frontend" | "backend";
 
 export type ViewportPreset = "desktop" | "tablet" | "mobile";
 
+export type RuntimeBackend = "ollama" | "mlx" | "llama_cpp" | "openai_compatible";
+
+export type MemoryScope = "project" | "global";
+
+export type MemoryCategory = "architecture" | "convention" | "preference" | "command" | "gotcha";
+
+export interface ShadcnProjectInfo {
+  style: string | null;
+  rsc: boolean | null;
+  tsx: boolean | null;
+  baseColor: string | null;
+  iconLibrary: string | null;
+  uiAlias: string | null;
+  utilsAlias: string | null;
+  uiDir: string | null;
+  installedComponents: string[];
+}
+
 export interface FileTreeEntry {
   name: string;
   relativePath: string;
@@ -23,6 +41,12 @@ export interface ProjectStackReport {
   packageManager: string | null;
   scripts: Record<string, string>;
   recommendedPlaybooks: string[];
+  frameworkVersions: Record<string, string>;
+  nextRouter: string | null;
+  tailwindVersion: number | null;
+  shadcnConfig: ShadcnProjectInfo | null;
+  projectRules: string | null;
+  repoMap: string;
 }
 
 export interface RuntimeHealthReport {
@@ -42,6 +66,9 @@ export interface HardwareProfile {
   maxTokens: number;
   temperature: number;
   disableThinking: boolean;
+  backend: RuntimeBackend;
+  adaptiveThinking: boolean;
+  autoDiagnostics: boolean;
 }
 
 export interface RuntimeConfig {
@@ -52,6 +79,30 @@ export interface RuntimeConfig {
   maxTokens: number;
   temperature: number;
   disableThinking: boolean;
+  backend: RuntimeBackend;
+  adaptiveThinking: boolean;
+  autoDiagnostics: boolean;
+}
+
+export interface MemoryEntry {
+  id: string;
+  scope: MemoryScope;
+  category: MemoryCategory;
+  content: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemorySnapshot {
+  global: MemoryEntry[];
+  project: MemoryEntry[];
+  workspaceKey: string | null;
+}
+
+export interface FileEditOperation {
+  targetText: string;
+  replacementText: string;
 }
 
 export interface FileSnapshot {

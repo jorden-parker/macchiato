@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -8,6 +7,8 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
+import { useState } from "react";
+import { parseMajorVersion } from "../lib/knowledge";
 import type { FileTreeEntry, ProjectStackReport } from "../types/studio";
 
 interface FileTreeSidebarProps {
@@ -20,6 +21,101 @@ interface FileTreeSidebarProps {
   onRefreshTree: () => void;
   onSelectFile: (relativePath: string) => void;
   onCloseFileViewer: () => void;
+}
+
+interface StackBadgeItem {
+  label: string;
+  subtle?: boolean;
+}
+
+function findMajorVersion(label: string, versions: Record<string, string>): number | null {
+  const normalized = label.toLowerCase().trim();
+  const candidates = [normalized, normalized.split(/\s+/)[0]];
+
+  if (normalized.includes("next")) {
+    candidates.push("next", "nextjs");
+  }
+  if (normalized.includes("tailwind")) {
+    candidates.push("tailwindcss", "tailwind");
+  }
+  if (normalized.includes("svelte")) {
+    candidates.push("svelte", "@sveltejs/kit");
+  }
+
+  for (const [key, version] of Object.entries(versions)) {
+    const keyLower = key.toLowerCase();
+    if (candidates.some((candidate) => keyLower === candidate)) {
+      const major = parseMajorVersion(version);
+      if (major !== null) {
+        return major;
+      }
+    }
+  }
+  return null;
+}
+
+function formatStackBadgeLabel(rawLabel: string, stack: ProjectStackReport): string {
+  const normalized = rawLabel.toLowerCase();
+  const versions = stack.frameworkVersions ?? {};
+  const major = findMajorVersion(rawLabel, versions);
+  const hasVersionDigit = /\d/.test(rawLabel);
+
+  if (normalized.includes("next")) {
+    const base = hasVersionDigit || major === null ? rawLabel : `${rawLabel} ${major}`;
+    if (stack.nextRouter && !normalized.includes(`(${stack.nextRouter.toLowerCase()})`)) {
+      return `${base} (${stack.nextRouter})`;
+    }
+    return base;
+  }
+
+  if (normalized.includes("tailwind")) {
+    const twVersion = stack.tailwindVersion ?? major;
+    if (twVersion !== null && !hasVersionDigit) {
+      return `Tailwind v${twVersion}`;
+    }
+    return rawLabel;
+  }
+
+  if (normalized.includes("shadcn")) {
+    const count = stack.shadcnConfig?.installedComponents.length ?? 0;
+    return count > 0 ? `shadcn/ui (${count})` : "shadcn/ui";
+  }
+
+  if (!hasVersionDigit && major !== null) {
+    return `${rawLabel} ${major}`;
+  }
+
+  return rawLabel;
+}
+
+function buildStackBadges(stack: ProjectStackReport): StackBadgeItem[] {
+  const rawItems = [...stack.frameworks, ...stack.stylingAndUi];
+  if (stack.shadcnConfig && !rawItems.some((item) => item.toLowerCase().includes("shadcn"))) {
+    rawItems.push("shadcn/ui");
+  }
+  rawItems.push(...stack.languages, ...stack.testRunners);
+
+  const badges: StackBadgeItem[] = [];
+  const seen = new Set<string>();
+
+  for (const item of rawItems) {
+    const formatted = formatStackBadgeLabel(item, stack);
+    const key = formatted.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    badges.push({ label: formatted });
+    if (badges.length >= 8) {
+      break;
+    }
+  }
+
+  if (stack.projectRules && stack.projectRules.trim().length > 0) {
+    badges.push({ label: "Rules", subtle: true });
+  }
+
+  return badges;
 }
 
 export function FileTreeSidebar({
@@ -49,12 +145,7 @@ export function FileTreeSidebar({
     });
   };
 
-  const stackBadges = stack
-    ? [...stack.frameworks, ...stack.stylingAndUi, ...stack.languages, ...stack.testRunners].slice(
-        0,
-        8,
-      )
-    : [];
+  const stackBadges = stack ? buildStackBadges(stack) : [];
 
   return (
     <aside
@@ -98,10 +189,14 @@ export function FileTreeSidebar({
         <div className="flex flex-wrap gap-1 border-b border-amber-100/10 px-3 py-2">
           {stackBadges.map((badge) => (
             <span
-              key={badge}
-              className="rounded-full border border-amber-300/15 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200/90"
+              key={badge.label}
+              className={
+                badge.subtle
+                  ? "rounded-full border border-emerald-300/20 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200/85"
+                  : "rounded-full border border-amber-300/15 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200/90"
+              }
             >
-              {badge}
+              {badge.label}
             </span>
           ))}
         </div>

@@ -1,35 +1,104 @@
-import { RefreshCw, Shield, X } from "lucide-react";
-import { useId } from "react";
+import { Brain, Plus, RefreshCw, Shield, Trash2, X } from "lucide-react";
+import { type FormEvent, useId, useState } from "react";
 import { HARDWARE_PROFILES, createRuntimeConfigFromProfile } from "../lib/profiles";
-import type { RuntimeConfig, RuntimeHealthReport } from "../types/studio";
+import type {
+  MemoryCategory,
+  MemoryEntry,
+  MemoryScope,
+  MemorySnapshot,
+  RuntimeBackend,
+  RuntimeConfig,
+  RuntimeHealthReport,
+} from "../types/studio";
 
 interface SettingsDialogProps {
   isOpen: boolean;
   runtimeConfig: RuntimeConfig;
   runtimeHealth: RuntimeHealthReport | null;
   isCheckingHealth: boolean;
+  memories: MemorySnapshot | null;
+  hasWorkspace: boolean;
   onChangeConfig: (next: RuntimeConfig) => void;
   onRefreshHealth: (baseUrl?: string) => void;
+  onSaveMemory: (
+    scope: MemoryScope,
+    category: MemoryCategory,
+    content: string,
+    tags: string[],
+  ) => Promise<void>;
+  onDeleteMemory: (id: string, scope: MemoryScope) => Promise<void>;
   onClose: () => void;
 }
+
+const BACKEND_OPTIONS: Array<{ value: RuntimeBackend; label: string }> = [
+  { value: "ollama", label: "Ollama" },
+  { value: "mlx", label: "Pure MLX" },
+  { value: "llama_cpp", label: "llama.cpp" },
+  { value: "openai_compatible", label: "OpenAI-Compatible" },
+];
+
+const MEMORY_CATEGORIES: Array<{ value: MemoryCategory; label: string }> = [
+  { value: "convention", label: "Convention" },
+  { value: "architecture", label: "Architecture" },
+  { value: "preference", label: "Preference" },
+  { value: "command", label: "Command" },
+  { value: "gotcha", label: "Gotcha" },
+];
 
 export function SettingsDialog({
   isOpen,
   runtimeConfig,
   runtimeHealth,
   isCheckingHealth,
+  memories,
+  hasWorkspace,
   onChangeConfig,
   onRefreshHealth,
+  onSaveMemory,
+  onDeleteMemory,
   onClose,
 }: SettingsDialogProps) {
   const endpointInputId = useId();
+  const backendSelectId = useId();
   const modelInputId = useId();
   const contextWindowInputId = useId();
+  const maxTokensInputId = useId();
   const temperatureInputId = useId();
+  const memoryScopeId = useId();
+  const memoryCategoryId = useId();
+  const memoryContentId = useId();
+
+  const [memoryScope, setMemoryScope] = useState<MemoryScope>(hasWorkspace ? "project" : "global");
+  const [memoryCategory, setMemoryCategory] = useState<MemoryCategory>("convention");
+  const [memoryContent, setMemoryContent] = useState("");
+  const [isSavingMemory, setIsSavingMemory] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
 
   if (!isOpen) {
     return null;
   }
+
+  const effectiveScope: MemoryScope = hasWorkspace ? memoryScope : "global";
+  const projectMemories = memories?.project ?? [];
+  const globalMemories = memories?.global ?? [];
+
+  const handleAddMemory = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = memoryContent.trim();
+    if (!trimmed || isSavingMemory) {
+      return;
+    }
+    setIsSavingMemory(true);
+    setMemoryError(null);
+    try {
+      await onSaveMemory(effectiveScope, memoryCategory, trimmed, []);
+      setMemoryContent("");
+    } catch (err) {
+      setMemoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSavingMemory(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
@@ -44,6 +113,7 @@ export function SettingsDialog({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close settings"
             className="rounded-lg p-1.5 text-stone-400 hover:bg-amber-100/10 hover:text-amber-50"
           >
             <X className="h-4 w-4" />
@@ -83,41 +153,70 @@ export function SettingsDialog({
           </div>
 
           <div className="space-y-3">
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label htmlFor={endpointInputId} className="text-xs font-medium text-stone-300">
-                  Local OpenAI-Compatible Endpoint
-                </label>
-                <button
-                  type="button"
-                  onClick={() => onRefreshHealth(runtimeConfig.baseUrl)}
-                  className="flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200"
-                >
-                  <RefreshCw className={`h-3 w-3 ${isCheckingHealth ? "animate-spin" : ""}`} />
-                  Test Connection
-                </button>
-              </div>
-              <input
-                id={endpointInputId}
-                type="text"
-                value={runtimeConfig.baseUrl}
-                onChange={(event) =>
-                  onChangeConfig({ ...runtimeConfig, baseUrl: event.target.value })
-                }
-                className="w-full rounded-lg border border-amber-100/15 bg-[#100d0b] px-3 py-2 font-mono text-xs text-amber-50 outline-none focus:border-amber-400/60"
-              />
-              {runtimeHealth && (
-                <div
-                  className={`mt-1.5 text-[11px] ${
-                    runtimeHealth.connected ? "text-emerald-300" : "text-rose-300"
-                  }`}
-                >
-                  {runtimeHealth.connected
-                    ? `Connected — ${runtimeHealth.models.length} local model(s) ready`
-                    : (runtimeHealth.error ?? "Not connected")}
+            <div className="grid grid-cols-[1fr_11rem] gap-3">
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label htmlFor={endpointInputId} className="text-xs font-medium text-stone-300">
+                    Local OpenAI-Compatible Endpoint
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onRefreshHealth(runtimeConfig.baseUrl)}
+                    className="flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isCheckingHealth ? "animate-spin" : ""}`} />
+                    Test Connection
+                  </button>
                 </div>
-              )}
+                <input
+                  id={endpointInputId}
+                  type="text"
+                  value={runtimeConfig.baseUrl}
+                  onChange={(event) =>
+                    onChangeConfig({ ...runtimeConfig, baseUrl: event.target.value })
+                  }
+                  className="w-full rounded-lg border border-amber-100/15 bg-[#100d0b] px-3 py-2 font-mono text-xs text-amber-50 outline-none focus:border-amber-400/60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor={backendSelectId}
+                  className="mb-1 block text-xs font-medium text-stone-300"
+                >
+                  Runtime Backend
+                </label>
+                <select
+                  id={backendSelectId}
+                  value={runtimeConfig.backend}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      backend: event.target.value as RuntimeBackend,
+                    })
+                  }
+                  className="w-full rounded-lg border border-amber-100/15 bg-[#100d0b] px-2.5 py-2 text-xs text-amber-100 outline-none focus:border-amber-400/60"
+                >
+                  {BACKEND_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
+
+            {runtimeHealth && (
+              <div
+                className={`text-[11px] ${
+                  runtimeHealth.connected ? "text-emerald-300" : "text-rose-300"
+                }`}
+              >
+                {runtimeHealth.connected
+                  ? `Connected — ${runtimeHealth.models.length} local model(s) ready`
+                  : (runtimeHealth.error ?? "Not connected")}
+              </div>
+            )}
 
             <div>
               <label
@@ -138,6 +237,7 @@ export function SettingsDialog({
                 />
                 {runtimeHealth && runtimeHealth.models.length > 0 && (
                   <select
+                    aria-label="Installed local models"
                     value={runtimeConfig.model}
                     onChange={(event) =>
                       onChangeConfig({ ...runtimeConfig, model: event.target.value })
@@ -155,13 +255,13 @@ export function SettingsDialog({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-3">
               <div>
                 <label
                   htmlFor={contextWindowInputId}
                   className="mb-1 block text-xs font-medium text-stone-300"
                 >
-                  Context Window ({Math.round(runtimeConfig.contextWindow / 1024)}K)
+                  Context ({Math.round(runtimeConfig.contextWindow / 1024)}K)
                 </label>
                 <input
                   id={contextWindowInputId}
@@ -182,10 +282,34 @@ export function SettingsDialog({
 
               <div>
                 <label
+                  htmlFor={maxTokensInputId}
+                  className="mb-1 block text-xs font-medium text-stone-300"
+                >
+                  Max Output ({runtimeConfig.maxTokens})
+                </label>
+                <input
+                  id={maxTokensInputId}
+                  type="range"
+                  min={1024}
+                  max={16384}
+                  step={512}
+                  value={runtimeConfig.maxTokens}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      maxTokens: Number(event.target.value),
+                    })
+                  }
+                  className="w-full accent-amber-400"
+                />
+              </div>
+
+              <div>
+                <label
                   htmlFor={temperatureInputId}
                   className="mb-1 block text-xs font-medium text-stone-300"
                 >
-                  Temperature ({runtimeConfig.temperature.toFixed(2)})
+                  Temp ({runtimeConfig.temperature.toFixed(2)})
                 </label>
                 <input
                   id={temperatureInputId}
@@ -205,27 +329,148 @@ export function SettingsDialog({
               </div>
             </div>
 
-            <label className="flex items-center justify-between rounded-xl border border-amber-100/10 bg-[#120f0d] px-3 py-2.5">
-              <div>
-                <div className="text-xs font-medium text-amber-50">
-                  Fast Direct Mode (Suppress Overthinking)
+            <div className="space-y-2">
+              <label className="flex items-center justify-between rounded-xl border border-amber-100/10 bg-[#120f0d] px-3 py-2.5">
+                <div>
+                  <div className="text-xs font-medium text-amber-50">
+                    Fast Direct Mode (Suppress Overthinking)
+                  </div>
+                  <div className="text-[11px] text-stone-400">
+                    Passes think=false to supported local models so responses stay snappy.
+                  </div>
                 </div>
-                <div className="text-[11px] text-stone-400">
-                  Passes think=false to supported local models so responses stay snappy.
+                <input
+                  type="checkbox"
+                  checked={runtimeConfig.disableThinking}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      disableThinking: event.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-amber-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between rounded-xl border border-amber-100/10 bg-[#120f0d] px-3 py-2.5">
+                <div>
+                  <div className="text-xs font-medium text-amber-50">Adaptive Thinking</div>
+                  <div className="text-[11px] text-stone-400">
+                    Plan on Turn 1, fast direct execution on follow-up tool rounds
+                  </div>
                 </div>
+                <input
+                  type="checkbox"
+                  checked={runtimeConfig.adaptiveThinking}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      adaptiveThinking: event.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-amber-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between rounded-xl border border-amber-100/10 bg-[#120f0d] px-3 py-2.5">
+                <div>
+                  <div className="text-xs font-medium text-amber-50">
+                    Auto-Diagnostics After Edits
+                  </div>
+                  <div className="text-[11px] text-stone-400">
+                    Run workspace linter/typecheck inline after file edits
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={runtimeConfig.autoDiagnostics}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      autoDiagnostics: event.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-amber-400"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-amber-200/15 bg-[#120f0d] p-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                <Brain className="h-3.5 w-3.5" />
+                Persistent Memory
               </div>
-              <input
-                type="checkbox"
-                checked={runtimeConfig.disableThinking}
-                onChange={(event) =>
-                  onChangeConfig({
-                    ...runtimeConfig,
-                    disableThinking: event.target.checked,
-                  })
+              <span className="text-[10px] text-stone-400">
+                Injected into system prompt across turns
+              </span>
+            </div>
+
+            <form onSubmit={(event) => void handleAddMemory(event)} className="space-y-2">
+              <div className="flex gap-2">
+                <select
+                  id={memoryScopeId}
+                  aria-label="Memory scope"
+                  value={effectiveScope}
+                  onChange={(event) => setMemoryScope(event.target.value as MemoryScope)}
+                  className="rounded-lg border border-amber-100/15 bg-[#100d0b] px-2 py-1.5 text-[11px] text-amber-100 outline-none focus:border-amber-400/60"
+                >
+                  {hasWorkspace && <option value="project">Project</option>}
+                  <option value="global">Global</option>
+                </select>
+                <select
+                  id={memoryCategoryId}
+                  aria-label="Memory category"
+                  value={memoryCategory}
+                  onChange={(event) => setMemoryCategory(event.target.value as MemoryCategory)}
+                  className="rounded-lg border border-amber-100/15 bg-[#100d0b] px-2 py-1.5 text-[11px] text-amber-100 outline-none focus:border-amber-400/60"
+                >
+                  {MEMORY_CATEGORIES.map((category) => (
+                    <option key={category.value} value={category.value}>
+                      {category.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  id={memoryContentId}
+                  aria-label="Memory content"
+                  type="text"
+                  value={memoryContent}
+                  onChange={(event) => setMemoryContent(event.target.value)}
+                  placeholder="Add convention, command, or preference..."
+                  className="min-w-0 flex-1 rounded-lg border border-amber-100/15 bg-[#100d0b] px-2.5 py-1.5 text-xs text-amber-50 placeholder:text-stone-500 outline-none focus:border-amber-400/60"
+                />
+                <button
+                  type="submit"
+                  disabled={!memoryContent.trim() || isSavingMemory}
+                  className="flex items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/30 disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" />
+                  Save
+                </button>
+              </div>
+              {memoryError && <div className="text-[11px] text-rose-300">{memoryError}</div>}
+            </form>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <MemoryBucket
+                title="Project Memories"
+                emptyMessage={
+                  hasWorkspace
+                    ? "No project memories saved yet."
+                    : "Open a workspace folder to manage repo-specific memories."
                 }
-                className="h-4 w-4 accent-amber-400"
+                entries={hasWorkspace ? projectMemories : []}
+                onDelete={(entry) => void onDeleteMemory(entry.id, entry.scope)}
               />
-            </label>
+              <MemoryBucket
+                title="Global Preferences"
+                emptyMessage="No global preferences saved yet."
+                entries={globalMemories}
+                onDelete={(entry) => void onDeleteMemory(entry.id, entry.scope)}
+              />
+            </div>
           </div>
 
           <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-3">
@@ -257,6 +502,51 @@ export function SettingsDialog({
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+interface MemoryBucketProps {
+  title: string;
+  emptyMessage: string;
+  entries: MemoryEntry[];
+  onDelete: (entry: MemoryEntry) => void;
+}
+
+function MemoryBucket({ title, emptyMessage, entries, onDelete }: MemoryBucketProps) {
+  return (
+    <div className="rounded-lg border border-amber-100/10 bg-[#100d0b] p-2.5">
+      <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-stone-300">
+        <span>{title}</span>
+        <span className="text-[10px] text-stone-500">{entries.length}</span>
+      </div>
+      {entries.length === 0 ? (
+        <div className="text-[11px] text-stone-500">{emptyMessage}</div>
+      ) : (
+        <ul className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
+          {entries.map((entry) => (
+            <li
+              key={entry.id}
+              className="flex items-start justify-between gap-2 rounded-md border border-amber-100/5 bg-[#161311] px-2 py-1.5 text-[11px]"
+            >
+              <div className="min-w-0 flex-1">
+                <span className="mr-1.5 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium text-amber-300 uppercase">
+                  {entry.category}
+                </span>
+                <span className="break-words text-stone-200">{entry.content}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onDelete(entry)}
+                aria-label={`Delete ${entry.scope} memory`}
+                className="shrink-0 rounded p-0.5 text-stone-500 transition hover:bg-rose-500/15 hover:text-rose-300"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
