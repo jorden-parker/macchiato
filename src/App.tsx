@@ -1,0 +1,386 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChatWorkspacePane } from "./components/ChatWorkspacePane";
+import { FileTreeSidebar } from "./components/FileTreeSidebar";
+import { PreviewAndServerPane } from "./components/PreviewAndServerPane";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { runAgentConversationTurn } from "./lib/agent";
+import {
+  cancelChatStream,
+  checkLocalRuntime,
+  isTauriEnvironment,
+  listEditSnapshots,
+  listWorkspaceTree,
+  listenToDevServerExits,
+  listenToDevServerLogs,
+  listenToDevServerUrls,
+  pickWorkspaceFolder,
+  readWorkspaceFile,
+  restoreEditSnapshot,
+  setWorkspacePath,
+  startDevServer,
+  stopDevServer,
+} from "./lib/bridge";
+import { createRuntimeConfigFromProfile } from "./lib/profiles";
+import type {
+  ApprovalMode,
+  ChatTurn,
+  FileSnapshot,
+  FileTreeEntry,
+  MascotMood,
+  PendingApproval,
+  PlaybookId,
+  ProjectStackReport,
+  RunningServerInfo,
+  RuntimeConfig,
+  RuntimeHealthReport,
+} from "./types/studio";
+
+const STORAGE_KEY_CONFIG = "macchiato.runtimeConfig.v1";
+
+function loadInitialRuntimeConfig(): RuntimeConfig {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_CONFIG);
+    if (saved) {
+      return JSON.parse(saved) as RuntimeConfig;
+    }
+  } catch {}
+  return createRuntimeConfigFromProfile("m4-pro-48gb");
+}
+
+export function App() {
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>(loadInitialRuntimeConfig);
+  const [runtimeHealth, setRuntimeHealth] = useState<RuntimeHealthReport | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
+  const [stack, setStack] = useState<ProjectStackReport | null>(null);
+  const [fileTree, setFileTree] = useState<FileTreeEntry[]>([]);
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [selectedFileContent, setSelectedFileContent] = useState<string | null>(null);
+
+  const [activePlaybooks, setActivePlaybooks] = useState<PlaybookId[]>([
+    "clean-code",
+    "tdd",
+    "frontend",
+  ]);
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
+  const [mood, setMood] = useState<MascotMood>("idle");
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const activeStreamIdRef = useRef<string | null>(null);
+
+  const [previewUrl, setPreviewUrl] = useState("http://localhost:3000");
+  const [runningServers, setRunningServers] = useState<RunningServerInfo[]>([]);
+  const [serverLogs, setServerLogs] = useState<
+    Array<{ serverId: string; stream: "stdout" | "stderr"; line: string }>
+  >([]);
+
+  const refreshRuntimeHealth = useCallback(async (targetUrl: string) => {
+    if (!isTauriEnvironment()) {
+      setRuntimeHealth({
+        connected: false,
+        baseUrl: targetUrl,
+        models: [],
+        error: "Launch via pnpm tauri:dev for local Ollama/MLX runtime bridge",
+      });
+      return;
+    }
+    setIsCheckingHealth(true);
+    try {
+      const report = await checkLocalRuntime(targetUrl);
+      setRuntimeHealth(report);
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(runtimeConfig));
+    } catch {}
+  }, [runtimeConfig]);
+
+  const initialBaseUrlRef = useRef(runtimeConfig.baseUrl);
+  useEffect(() => {
+    void refreshRuntimeHealth(initialBaseUrlRef.current);
+  }, [refreshRuntimeHealth]);
+
+  useEffect(() => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+
+    let unlistenLogs: (() => void) | null = null;
+    let unlistenUrls: (() => void) | null = null;
+    let unlistenExits: (() => void) | null = null;
+
+    Promise.all([
+      listenToDevServerLogs((payload) => {
+        setServerLogs((previous) => [...previous.slice(-400), payload]);
+      }),
+      listenToDevServerUrls((payload) => {
+        setRunningServers((previous) =>
+          previous.map((server) =>
+            server.id === payload.serverId ? { ...server, detectedUrl: payload.url } : server,
+          ),
+        );
+        setPreviewUrl(payload.url);
+      }),
+      listenToDevServerExits((payload) => {
+        setRunningServers((previous) =>
+          previous.filter((server) => server.id !== payload.serverId),
+        );
+      }),
+    ]).then(([logsOff, urlsOff, exitsOff]) => {
+      unlistenLogs = logsOff;
+      unlistenUrls = urlsOff;
+      unlistenExits = exitsOff;
+    });
+
+    return () => {
+      unlistenLogs?.();
+      unlistenUrls?.();
+      unlistenExits?.();
+    };
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    const [tree, editHistory] = await Promise.all([listWorkspaceTree(5), listEditSnapshots()]);
+    setFileTree(tree);
+    setSnapshots(editHistory);
+  }, []);
+
+  const handlePickWorkspace = async () => {
+    const folder = await pickWorkspaceFolder();
+    if (!folder) {
+      return;
+    }
+    const detectedStack = await setWorkspacePath(folder);
+    setStack(detectedStack);
+    const recommended = detectedStack.recommendedPlaybooks.filter(
+      (id): id is PlaybookId =>
+        id === "clean-code" || id === "tdd" || id === "frontend" || id === "backend",
+    );
+    if (recommended.length > 0) {
+      setActivePlaybooks(recommended);
+    }
+    setSelectedFilePath(null);
+    setSelectedFileContent(null);
+    await refreshWorkspace();
+  };
+
+  const handleSelectFile = async (relativePath: string) => {
+    try {
+      const content = await readWorkspaceFile(relativePath, 1, 250);
+      setSelectedFilePath(relativePath);
+      setSelectedFileContent(content);
+    } catch (err) {
+      setSelectedFilePath(relativePath);
+      setSelectedFileContent(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleTogglePlaybook = (id: PlaybookId) => {
+    setActivePlaybooks((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  };
+
+  const handleRequestApproval = useCallback(
+    (approval: Omit<PendingApproval, "resolve">) =>
+      new Promise<boolean>((resolve) => {
+        setPendingApproval({
+          ...approval,
+          resolve: (approved) => {
+            setPendingApproval(null);
+            resolve(approved);
+          },
+        });
+      }),
+    [],
+  );
+
+  const handleSendMessage = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || isStreaming) {
+      return;
+    }
+
+    const userTurn: ChatTurn = {
+      id: crypto.randomUUID(),
+      role: "user",
+      content: trimmed,
+      toolCalls: [],
+      createdAt: new Date().toISOString(),
+    };
+    const assistantTurnId = crypto.randomUUID();
+    const placeholderAssistant: ChatTurn = {
+      id: assistantTurnId,
+      role: "assistant",
+      content: "",
+      toolCalls: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextHistory = [...turns, userTurn];
+    setTurns([...nextHistory, placeholderAssistant]);
+    setIsStreaming(true);
+
+    try {
+      await runAgentConversationTurn({
+        history: nextHistory,
+        runtimeConfig,
+        activePlaybooks,
+        projectStack: stack,
+        approvalMode,
+        callbacks: {
+          onAssistantUpdate: (content, toolCalls) => {
+            setTurns((previous) =>
+              previous.map((turn) =>
+                turn.id === assistantTurnId ? { ...turn, content, toolCalls } : turn,
+              ),
+            );
+          },
+          onMoodChange: setMood,
+          onRequestApproval: handleRequestApproval,
+          onWorkspaceMutated: () => {
+            void refreshWorkspace();
+          },
+          onOpenPreviewUrl: (url) => {
+            setPreviewUrl(url);
+          },
+          onStreamIdAssigned: (requestId) => {
+            activeStreamIdRef.current = requestId;
+          },
+        },
+      });
+    } catch (err) {
+      const errorText = err instanceof Error ? err.message : String(err);
+      setMood("error");
+      setTurns((previous) =>
+        previous.map((turn) =>
+          turn.id === assistantTurnId
+            ? {
+                ...turn,
+                content: turn.content
+                  ? `${turn.content}\n\nError: ${errorText}`
+                  : `Could not complete request: ${errorText}`,
+              }
+            : turn,
+        ),
+      );
+    } finally {
+      setIsStreaming(false);
+      activeStreamIdRef.current = null;
+    }
+  };
+
+  const handleStopStreaming = () => {
+    const currentId = activeStreamIdRef.current;
+    if (currentId && isTauriEnvironment()) {
+      void cancelChatStream(currentId);
+    }
+    if (pendingApproval) {
+      pendingApproval.resolve(false);
+    }
+    setIsStreaming(false);
+    setMood("idle");
+  };
+
+  const handleRestoreSnapshot = async (snapshotId: string) => {
+    await restoreEditSnapshot(snapshotId);
+    await refreshWorkspace();
+  };
+
+  const handleStartServer = async (command: string) => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    const info = await startDevServer(command);
+    setRunningServers((previous) => [...previous, info]);
+  };
+
+  const handleStopServer = async (serverId: string) => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    await stopDevServer(serverId);
+    setRunningServers((previous) => previous.filter((server) => server.id !== serverId));
+  };
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#12100e] text-[#f5efe8]">
+      <div className="flex h-8 shrink-0 items-center justify-center border-b border-amber-100/10 bg-[#14110f] text-[11px] font-medium tracking-wide text-amber-200/75 select-none">
+        Macchiato — Local Full-Stack AI Studio
+      </div>
+
+      <main className="flex min-h-0 flex-1 overflow-hidden">
+        <FileTreeSidebar
+          stack={stack}
+          fileTree={fileTree}
+          selectedFilePath={selectedFilePath}
+          selectedFileContent={selectedFileContent}
+          onPickWorkspace={handlePickWorkspace}
+          onRefreshTree={() => void refreshWorkspace()}
+          onSelectFile={(path) => void handleSelectFile(path)}
+          onCloseFileViewer={() => {
+            setSelectedFilePath(null);
+            setSelectedFileContent(null);
+          }}
+        />
+
+        <ChatWorkspacePane
+          mood={mood}
+          runtimeConfig={runtimeConfig}
+          runtimeHealth={runtimeHealth}
+          activePlaybooks={activePlaybooks}
+          approvalMode={approvalMode}
+          turns={turns}
+          pendingApproval={pendingApproval}
+          snapshots={snapshots}
+          isStreaming={isStreaming}
+          hasWorkspace={stack !== null}
+          onTogglePlaybook={handleTogglePlaybook}
+          onToggleApprovalMode={() =>
+            setApprovalMode((previous) => (previous === "ask" ? "auto" : "ask"))
+          }
+          onOpenSettings={() => setIsSettingsOpen(true)}
+          onSendMessage={(text) => void handleSendMessage(text)}
+          onStopStreaming={handleStopStreaming}
+          onRestoreSnapshot={(id) => void handleRestoreSnapshot(id)}
+          onClearConversation={() => {
+            setTurns([]);
+            setMood("idle");
+          }}
+        />
+
+        <PreviewAndServerPane
+          previewUrl={previewUrl}
+          onChangePreviewUrl={setPreviewUrl}
+          stack={stack}
+          runningServers={runningServers}
+          serverLogs={serverLogs}
+          onStartServer={(command) => void handleStartServer(command)}
+          onStopServer={(serverId) => void handleStopServer(serverId)}
+          onClearLogs={() => setServerLogs([])}
+          isModalOpen={isSettingsOpen}
+        />
+      </main>
+
+      <SettingsDialog
+        isOpen={isSettingsOpen}
+        runtimeConfig={runtimeConfig}
+        runtimeHealth={runtimeHealth}
+        isCheckingHealth={isCheckingHealth}
+        onChangeConfig={setRuntimeConfig}
+        onRefreshHealth={(url) => void refreshRuntimeHealth(url ?? runtimeConfig.baseUrl)}
+        onClose={() => setIsSettingsOpen(false)}
+      />
+    </div>
+  );
+}

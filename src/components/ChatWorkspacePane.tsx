@@ -1,0 +1,553 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { ENGINEERING_PLAYBOOKS } from "../lib/playbooks";
+import type {
+  ApprovalMode,
+  ChatTurn,
+  FileSnapshot,
+  MascotMood,
+  PendingApproval,
+  PlaybookId,
+  RuntimeConfig,
+  RuntimeHealthReport,
+  ToolCallRecord,
+} from "../types/studio";
+import { MacchiatoMascot, getMoodStatusLabel } from "./MacchiatoMascot";
+import { UnifiedDiffView } from "./UnifiedDiffView";
+
+interface ChatWorkspacePaneProps {
+  mood: MascotMood;
+  runtimeConfig: RuntimeConfig;
+  runtimeHealth: RuntimeHealthReport | null;
+  activePlaybooks: PlaybookId[];
+  approvalMode: ApprovalMode;
+  turns: ChatTurn[];
+  pendingApproval: PendingApproval | null;
+  snapshots: FileSnapshot[];
+  isStreaming: boolean;
+  hasWorkspace: boolean;
+  onTogglePlaybook: (id: PlaybookId) => void;
+  onToggleApprovalMode: () => void;
+  onOpenSettings: () => void;
+  onSendMessage: (text: string) => void;
+  onStopStreaming: () => void;
+  onRestoreSnapshot: (snapshotId: string) => void;
+  onClearConversation: () => void;
+}
+
+const TOOL_STATUS_STYLES: Record<ToolCallRecord["status"], string> = {
+  pending: "border-amber-400/30 bg-amber-500/10 text-amber-200",
+  approved: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
+  rejected: "border-rose-400/30 bg-rose-500/10 text-rose-200",
+  running: "border-amber-300/40 bg-amber-500/20 text-amber-100",
+  completed: "border-emerald-400/25 bg-emerald-500/10 text-emerald-300",
+  error: "border-rose-400/35 bg-rose-500/15 text-rose-300",
+};
+
+function renderInlineSegments(text: string) {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, position) => ({
+    key: `seg-${position}-${part.slice(0, 12)}`,
+    part,
+  }));
+  return parts.map(({ key, part }) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={key}
+          className="rounded bg-[#0d0b0a] px-1.5 py-0.5 font-mono text-[11px] text-amber-200"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={key} className="font-semibold text-amber-50">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <span key={key}>{part}</span>;
+  });
+}
+
+function AssistantMessageBody({ content }: { content: string }) {
+  const blocks = content.split(/(```[\s\S]*?```)/g).map((block, position) => ({
+    key: `blk-${position}-${block.slice(0, 16)}`,
+    block,
+  }));
+
+  return (
+    <div className="space-y-2 text-[13px] leading-relaxed text-stone-200">
+      {blocks.map(({ key, block }) => {
+        if (block.startsWith("```") && block.endsWith("```")) {
+          const firstNewline = block.indexOf("\n");
+          const language = firstNewline > 3 ? block.slice(3, firstNewline).trim() : "";
+          const code = firstNewline !== -1 ? block.slice(firstNewline + 1, -3) : block.slice(3, -3);
+
+          return (
+            <div
+              key={key}
+              className="overflow-hidden rounded-xl border border-amber-100/10 bg-[#0d0b0a]"
+            >
+              {language && (
+                <div className="border-b border-amber-100/10 bg-[#14110f] px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-stone-400">
+                  {language}
+                </div>
+              )}
+              <pre className="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed text-amber-50">
+                {code}
+              </pre>
+            </div>
+          );
+        }
+
+        if (!block.trim()) {
+          return null;
+        }
+
+        return (
+          <div key={key} className="whitespace-pre-wrap break-words">
+            {renderInlineSegments(block)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface ToolCallCardProps {
+  toolCall: ToolCallRecord;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onRestoreSnapshot: (snapshotId: string) => void;
+}
+
+function ToolCallCard({
+  toolCall,
+  isExpanded,
+  onToggleExpand,
+  onRestoreSnapshot,
+}: ToolCallCardProps) {
+  return (
+    <div className="overflow-hidden rounded-xl border border-amber-100/10 bg-[#161311]">
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={onToggleExpand}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          {isExpanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+          )}
+          <Wrench className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
+          <span className="truncate font-mono text-xs font-medium text-amber-100">
+            {toolCall.name}
+          </span>
+          <span
+            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${TOOL_STATUS_STYLES[toolCall.status]}`}
+          >
+            {toolCall.status}
+          </span>
+        </button>
+
+        {toolCall.snapshotId && (
+          <button
+            type="button"
+            onClick={() => {
+              if (toolCall.snapshotId) {
+                onRestoreSnapshot(toolCall.snapshotId);
+              }
+            }}
+            className="flex shrink-0 items-center gap-1 rounded-md border border-amber-300/20 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Undo
+          </button>
+        )}
+      </div>
+
+      {isExpanded && (
+        <div className="space-y-2 border-t border-amber-100/10 bg-[#12100e] px-3 py-2.5">
+          {toolCall.safetyNote && (
+            <div className="flex items-start gap-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>{toolCall.safetyNote}</span>
+            </div>
+          )}
+
+          {toolCall.argumentsJson && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-stone-500">
+                Arguments
+              </div>
+              <pre className="max-h-32 overflow-auto rounded-lg border border-amber-100/10 bg-[#0d0b0a] p-2 font-mono text-[11px] text-stone-300">
+                {toolCall.argumentsJson}
+              </pre>
+            </div>
+          )}
+
+          {toolCall.unifiedDiff && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-stone-500">
+                Diff
+              </div>
+              <UnifiedDiffView diffText={toolCall.unifiedDiff} />
+            </div>
+          )}
+
+          {toolCall.output && (
+            <div>
+              <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-stone-500">
+                Output
+              </div>
+              <pre className="max-h-44 overflow-auto whitespace-pre-wrap rounded-lg border border-amber-100/10 bg-[#0d0b0a] p-2 font-mono text-[11px] text-stone-300">
+                {toolCall.output}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ChatWorkspacePane({
+  mood,
+  runtimeConfig,
+  runtimeHealth,
+  activePlaybooks,
+  approvalMode,
+  turns,
+  pendingApproval,
+  snapshots,
+  isStreaming,
+  hasWorkspace,
+  onTogglePlaybook,
+  onToggleApprovalMode,
+  onOpenSettings,
+  onSendMessage,
+  onStopStreaming,
+  onRestoreSnapshot,
+  onClearConversation,
+}: ChatWorkspacePaneProps) {
+  const [draft, setDraft] = useState("");
+  const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (turns.length > 0 || pendingApproval !== null || isStreaming) {
+      scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [turns.length, pendingApproval, isStreaming]);
+
+  const handleSubmit = () => {
+    const trimmed = draft.trim();
+    if (!trimmed || isStreaming || !hasWorkspace) {
+      return;
+    }
+    setDraft("");
+    onSendMessage(trimmed);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  const toggleToolExpanded = (toolCall: ToolCallRecord) => {
+    const defaultExpanded = Boolean(toolCall.unifiedDiff || toolCall.status === "error");
+    setExpandedToolIds((previous) => ({
+      ...previous,
+      [toolCall.id]: !(previous[toolCall.id] ?? defaultExpanded),
+    }));
+  };
+
+  const latestSnapshot = snapshots.length > 0 ? snapshots[0] : null;
+  const isConnected = Boolean(runtimeHealth?.connected);
+
+  return (
+    <section className="flex h-full min-w-0 flex-1 flex-col bg-[#12100e]">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100/10 bg-[#161311] px-4 py-2.5">
+        <div className="flex items-center gap-2.5">
+          <MacchiatoMascot mood={mood} size={34} />
+          <div>
+            <div className="text-xs font-semibold tracking-wide text-amber-50">Macchiato</div>
+            <div className="text-[11px] text-amber-200/75">{getMoodStatusLabel(mood)}</div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="flex items-center gap-2 rounded-full border border-amber-100/15 bg-[#191512] px-3 py-1 text-xs text-amber-100 transition hover:border-amber-300/35 hover:bg-[#211b17]"
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                isConnected
+                  ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+                  : "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.6)]"
+              }`}
+            />
+            <span className="max-w-44 truncate font-mono text-[11px]">
+              {runtimeConfig.model || "Select model"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleApprovalMode}
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
+              approvalMode === "ask"
+                ? "border-amber-300/30 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
+                : "border-emerald-400/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+            }`}
+          >
+            {approvalMode === "ask" ? (
+              <>
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-300" />
+                Ask before edits
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+                Auto-apply + Undo
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClearConversation}
+            disabled={turns.length === 0 && !isStreaming}
+            title="Clear conversation"
+            className="flex items-center gap-1 rounded-lg border border-amber-100/10 bg-[#191512] px-2.5 py-1 text-[11px] text-stone-300 transition hover:border-amber-200/25 hover:text-amber-50 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Clear
+          </button>
+        </div>
+      </header>
+
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-amber-100/10 bg-[#161311]/70 px-4 py-2">
+        <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-stone-500">
+          Playbooks
+        </span>
+        {ENGINEERING_PLAYBOOKS.map((playbook) => {
+          const isActive = activePlaybooks.includes(playbook.id);
+          return (
+            <button
+              key={playbook.id}
+              type="button"
+              title={playbook.shortDescription}
+              onClick={() => onTogglePlaybook(playbook.id)}
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                isActive
+                  ? "border-amber-400/45 bg-amber-500/20 text-amber-100"
+                  : "border-amber-100/10 bg-[#191512] text-stone-400 hover:border-amber-200/25 hover:text-stone-200"
+              }`}
+            >
+              {playbook.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+        {turns.length === 0 && (
+          <div className="mx-auto mt-10 max-w-md rounded-2xl border border-amber-100/10 bg-[#161311] p-6 text-center">
+            <div className="mb-3 flex justify-center">
+              <MacchiatoMascot mood={mood} size={52} />
+            </div>
+            <h3 className="text-sm font-semibold text-amber-50">
+              {hasWorkspace ? "Ready to brew in your workspace" : "Open a project folder to begin"}
+            </h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-stone-400">
+              {hasWorkspace
+                ? "Ask Macchiato to inspect files, implement features, write tests, or run commands locally."
+                : "Use the sidebar Open button to select a repository, then start prompting."}
+            </p>
+          </div>
+        )}
+
+        {turns.map((turn) => {
+          if (turn.role === "user") {
+            return (
+              <div key={turn.id} className="flex justify-end">
+                <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-amber-400/25 bg-amber-500/15 px-4 py-2.5 text-[13px] leading-relaxed text-amber-50 whitespace-pre-wrap break-words">
+                  {turn.content}
+                </div>
+              </div>
+            );
+          }
+
+          return (
+            <div key={turn.id} className="space-y-2.5">
+              {turn.content && (
+                <div className="rounded-2xl border border-amber-100/10 bg-[#191512] px-4 py-3">
+                  <AssistantMessageBody content={turn.content} />
+                </div>
+              )}
+
+              {turn.toolCalls.length > 0 && (
+                <div className="space-y-2">
+                  {turn.toolCalls.map((toolCall) => {
+                    const defaultExpanded = Boolean(
+                      toolCall.unifiedDiff || toolCall.status === "error",
+                    );
+                    const isExpanded = expandedToolIds[toolCall.id] ?? defaultExpanded;
+                    return (
+                      <ToolCallCard
+                        key={toolCall.id}
+                        toolCall={toolCall}
+                        isExpanded={isExpanded}
+                        onToggleExpand={() => toggleToolExpanded(toolCall)}
+                        onRestoreSnapshot={onRestoreSnapshot}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {pendingApproval && (
+          <div className="rounded-2xl border border-amber-400/45 bg-[#191512] p-4 shadow-lg shadow-black/40">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="rounded-lg bg-amber-500/20 p-2 text-amber-300">
+                  <ShieldAlert className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-semibold text-amber-50">
+                    Approval Required ·{" "}
+                    <span className="font-mono">{pendingApproval.toolName}</span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-stone-300">{pendingApproval.summary}</p>
+                </div>
+              </div>
+            </div>
+
+            {pendingApproval.safetyReason && (
+              <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <span>{pendingApproval.safetyReason}</span>
+              </div>
+            )}
+
+            {pendingApproval.command && (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-100/15 bg-[#0d0b0a] px-3 py-2 font-mono text-xs text-amber-100">
+                <Terminal className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span className="overflow-x-auto whitespace-pre">{pendingApproval.command}</span>
+              </div>
+            )}
+
+            {pendingApproval.unifiedDiff && (
+              <div className="mt-3">
+                <UnifiedDiffView diffText={pendingApproval.unifiedDiff} />
+              </div>
+            )}
+
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => pendingApproval.resolve(false)}
+                className="flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20"
+              >
+                <X className="h-3.5 w-3.5" />
+                Reject
+              </button>
+              <button
+                type="button"
+                onClick={() => pendingApproval.resolve(true)}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-[#12100e] transition hover:bg-amber-400"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Approve
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div ref={scrollEndRef} />
+      </div>
+
+      <div className="border-t border-amber-100/10 bg-[#161311] p-3">
+        {latestSnapshot && (
+          <div className="mb-2 flex items-center justify-between rounded-lg border border-amber-100/10 bg-[#191512] px-3 py-1.5 text-[11px]">
+            <span className="truncate text-stone-400">
+              Last edit:{" "}
+              <span className="font-mono text-amber-200/90">{latestSnapshot.relativePath}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onRestoreSnapshot(latestSnapshot.id)}
+              className="ml-2 flex shrink-0 items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-medium text-amber-200 transition hover:bg-amber-500/25"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Undo
+            </button>
+          </div>
+        )}
+
+        <div className="flex items-end gap-2 rounded-2xl border border-amber-100/15 bg-[#191512] p-2 focus-within:border-amber-400/50">
+          <textarea
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={handleKeyDown}
+            rows={2}
+            disabled={!hasWorkspace}
+            placeholder={
+              hasWorkspace
+                ? "Ask Macchiato to edit code, run tests, or inspect the repo... (Enter to send, Shift+Enter for newline)"
+                : "Open a workspace folder in the sidebar first..."
+            }
+            className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1 text-xs leading-relaxed text-amber-50 placeholder-stone-500 outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          />
+
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={onStopStreaming}
+              title="Stop streaming"
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-rose-500/20 px-3 text-xs font-medium text-rose-200 transition hover:bg-rose-500/30"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleSubmit}
+              disabled={!hasWorkspace || draft.trim().length === 0}
+              title="Send message"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-[#12100e] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-stone-800 disabled:text-stone-500"
+            >
+              <ArrowUp className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

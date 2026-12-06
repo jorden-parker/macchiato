@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+@keyframes steamFloat {
+  0% {
+    transform: translateY(2px);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translateY(-3px);
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateY(-7px);
+    opacity: 0;
+  }
+}
+
+@keyframes gentleBob {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+
+.macchiato-steam {
+  animation: steamFloat 2.4s ease-in-out infinite;
+}
+
+.macchiato-steam-delayed {
+  animation: steamFloat 2.4s ease-in-out 0.9s infinite;
+}
+
+.macchiato-bob {
+  animation: gentleBob 2.2s ease-in-out infinite;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(217, 179, 140, 0.18);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(217, 179, 140, 0.34);
+}

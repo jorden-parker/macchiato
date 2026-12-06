@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -lt 1 ] || [ ! -f "$1" ]; then
+  echo "commit-msg hook: missing commit message file" >&2
+  exit 1
+fi
+
+first_line=$(head -n 1 "$1" | tr -d '\r')
+
+if [[ "$first_line" =~ ^Merge\  ]]; then
+  exit 0
+fi
+
+pattern='^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(\([a-z0-9._/-]+\))?!?: .+'
+
+if [[ ! "$first_line" =~ $pattern ]]; then
+  echo "Invalid commit message: \"$first_line\"" >&2
+  echo "Expected Conventional Commits format: <type>(<scope>): <description>" >&2
+  echo "Allowed types: feat, fix, chore, docs, style, refactor, perf, test, build, ci, revert" >&2
+  exit 1
+fi

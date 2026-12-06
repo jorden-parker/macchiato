@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo_root"
+
+pnpm format:check
+pnpm lint
+pnpm test
+
+if command -v cargo >/dev/null 2>&1 && cargo fmt --version >/dev/null 2>&1; then
+  cargo fmt --manifest-path src-tauri/Cargo.toml --check
+fi
+
+cargo test --manifest-path src-tauri/Cargo.toml --offline
