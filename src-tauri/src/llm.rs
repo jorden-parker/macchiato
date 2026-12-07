@@ -449,6 +449,34 @@ impl StreamProgress {
     }
 }
 
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn wait_for_start<F: std::future::Future>(
+    future: F,
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<F::Output>, tokio::time::error::Elapsed> {
+    tokio::select! {
+        _ = cancel => Ok(None),
+        result = tokio::time::timeout_at(deadline, future) => result.map(Some),
+    }
+}
+
+async fn runtime_error_message(
+    response: reqwest::Response,
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    let status = response.status();
+    match wait_for_start(response.text(), cancel, deadline).await {
+        Ok(Some(Ok(body))) if !body.is_empty() => {
+            Some(format!("Local runtime error ({status}): {body}"))
+        }
+        Ok(None) => None,
+        _ => Some(format!("Local runtime error ({status})")),
+    }
+}
+
 #[tauri::command]
 pub async fn stream_chat_completion(
     request: ChatStreamRequest,
@@ -506,17 +534,46 @@ pub async fn stream_chat_completion(
         false,
     );
 
-    let response_result = post_json_with_localhost_fallback(
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    let post = post_json_with_localhost_fallback(
         &state.http_client,
         &endpoint,
         fallback_endpoint.as_deref(),
         &payload,
         None,
-    )
-    .await;
+    );
+    let startup = match wait_for_start(post, &mut cancel_rx, deadline).await {
+        Ok(Some(Ok(response))) if !response.status().is_success() => {
+            runtime_error_message(response, &mut cancel_rx, deadline).await.map(Err)
+        }
+        Ok(Some(result)) => Some(result.map_err(|err| format!("Failed to connect to local runtime: {err}"))),
+        Ok(None) => None,
+        Err(_) => Some(Err(format!("No complete HTTP response headers from {backend} within {}s. Check the runtime before retrying.", START_TIMEOUT.as_secs()))),
+    };
+    let response_result = match startup {
+        Some(result) => result,
+        None => {
+            cleanup_stream(&state, &request.request_id);
+            crate::runtime::emit_runtime_log(
+                &app,
+                "llm",
+                "Cancelled while waiting for the runtime response.",
+                false,
+            );
+            let _ = app.emit(
+                "llm-stream-finished",
+                StreamFinishedPayload {
+                    request_id: request.request_id,
+                    cancelled: true,
+                    error: None,
+                },
+            );
+            return Ok(());
+        }
+    };
 
     let response = match response_result {
-        Ok(resp) if resp.status().is_success() => {
+        Ok(resp) => {
             crate::runtime::emit_runtime_log(
                 &app,
                 "llm",
@@ -529,25 +586,8 @@ pub async fn stream_chat_completion(
             );
             resp
         }
-        Ok(resp) => {
-            let status = resp.status();
-            let body_text = resp.text().await.unwrap_or_default();
+        Err(message) => {
             cleanup_stream(&state, &request.request_id);
-            let message = format!("Local runtime error ({}): {}", status, body_text);
-            crate::runtime::emit_runtime_log(&app, "llm", &message, false);
-            let _ = app.emit(
-                "llm-stream-finished",
-                StreamFinishedPayload {
-                    request_id: request.request_id,
-                    cancelled: false,
-                    error: Some(message.clone()),
-                },
-            );
-            return Err(message);
-        }
-        Err(err) => {
-            cleanup_stream(&state, &request.request_id);
-            let message = format!("Failed to connect to local runtime: {}", err);
             crate::runtime::emit_runtime_log(&app, "llm", &message, false);
             let _ = app.emit(
                 "llm-stream-finished",
@@ -570,6 +610,10 @@ pub async fn stream_chat_completion(
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if !progress.first_token_seen => {
+                stream_error = Some(format!("{backend} accepted the request but produced no first token within {}s of the POST. Check the runtime before retrying.", START_TIMEOUT.as_secs()));
+                break;
+            }
             _ = &mut cancel_rx => {
                 was_cancelled = true;
                 break;
@@ -1033,6 +1077,40 @@ fn cleanup_stream(state: &State<'_, AppState>, request_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_start_is_bounded_and_cancellable() {
+        let (tx, mut rx) = oneshot::channel();
+        let stalled = std::future::pending::<()>;
+        assert!(
+            wait_for_start(stalled(), &mut rx, tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        tx.send(()).unwrap();
+        let later = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(wait_for_start(stalled(), &mut rx, later)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_error_body_preserves_http_status() {
+        let body = reqwest::Body::wrap_stream(futures_util::stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >());
+        let response = tauri::http::Response::builder()
+            .status(503)
+            .body(body)
+            .unwrap()
+            .into();
+        let (_tx, mut rx) = oneshot::channel();
+        let message = runtime_error_message(response, &mut rx, tokio::time::Instant::now())
+            .await
+            .expect("not cancelled");
+        assert!(message.contains("503 Service Unavailable"), "{message}");
+    }
 
     fn sample_request(
         base_url: &str,
