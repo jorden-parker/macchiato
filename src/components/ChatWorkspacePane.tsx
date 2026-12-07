@@ -330,6 +330,12 @@ export function ChatWorkspacePane({
   }, [turns.length, pendingApproval, isStreaming]);
 
   useEffect(() => {
+    if (runtimeDisplayState.phase === "error" && runtimeLogs.length > 0) {
+      setShowBannerLogs(true);
+    }
+  }, [runtimeDisplayState.phase, runtimeLogs.length]);
+
+  useEffect(() => {
     if (showBannerLogs && runtimeLogs.length > 0 && bannerLogRef.current) {
       bannerLogRef.current.scrollTop = bannerLogRef.current.scrollHeight;
     }

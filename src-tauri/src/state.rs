@@ -58,6 +58,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let http_client = reqwest::Client::builder()
+            .no_proxy()
             .pool_max_idle_per_host(8)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

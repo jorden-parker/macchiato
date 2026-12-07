@@ -23,6 +23,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .setup(|app| {
+            runtime::cleanup_orphaned_runtime_pid(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             workspace::set_workspace_path,
             workspace::get_workspace_stack,

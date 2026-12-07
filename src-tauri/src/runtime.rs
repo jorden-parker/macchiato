@@ -1,6 +1,6 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::{timeout, Duration};
+use tokio::time::{sleep, timeout, Duration, Instant};
 
 use crate::state::{AppState, ManagedRuntimeProcess, ManagedRuntimeStatus};
 
@@ -127,22 +127,78 @@ pub struct RuntimeCommandSpec {
     pub command_preview: String,
 }
 
+static SHELL_BINARY_CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+
+fn shell_binary_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    SHELL_BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn append_matching_sub_bin_dirs(
+    dirs: &mut Vec<PathBuf>,
+    parent: &Path,
+    name_prefix: Option<&str>,
+    subpath: &str,
+) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut matched = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(prefix) = name_prefix {
+            let matches_prefix = entry
+                .file_name()
+                .to_str()
+                .map(|name| name.starts_with(prefix))
+                .unwrap_or(false);
+            if !matches_prefix {
+                continue;
+            }
+        }
+        let candidate = entry.path().join(subpath);
+        if candidate.is_dir() {
+            matched.push(candidate);
+        }
+    }
+    matched.sort();
+    dirs.extend(matched);
+}
+
 fn common_macos_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
+        PathBuf::from("/Applications/Ollama.app/Contents/Resources"),
     ];
 
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
         dirs.push(home.join(".pyenv/shims"));
+        dirs.push(home.join(".mise/shims"));
+        dirs.push(home.join(".asdf/shims"));
+        dirs.push(home.join("miniforge3/bin"));
         dirs.push(home.join("miniconda3/bin"));
         dirs.push(home.join("anaconda3/bin"));
         dirs.push(home.join(".venv/bin"));
+        append_matching_sub_bin_dirs(&mut dirs, &home.join("Library/Python"), None, "bin");
     }
 
+    dirs.push(PathBuf::from("/opt/miniconda3/bin"));
+    dirs.push(PathBuf::from("/opt/anaconda3/bin"));
+    append_matching_sub_bin_dirs(
+        &mut dirs,
+        Path::new("/Library/Frameworks/Python.framework/Versions"),
+        None,
+        "bin",
+    );
+    append_matching_sub_bin_dirs(
+        &mut dirs,
+        Path::new("/opt/homebrew/opt"),
+        Some("python@"),
+        "libexec/bin",
+    );
     dirs.push(PathBuf::from("/opt/homebrew/opt/python/libexec/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
     dirs
 }
 
@@ -165,7 +221,52 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Discovers a runtime binary on `PATH` or common macOS / Apple Silicon install directories.
+fn is_allowlisted_shell_binary(binary_name: &str) -> bool {
+    matches!(
+        binary_name,
+        "ollama" | "mlx_lm.server" | "llama-server" | "python3"
+    )
+}
+
+fn resolve_binary_via_login_shell(binary_name: &str) -> Option<PathBuf> {
+    if !is_allowlisted_shell_binary(binary_name) {
+        return None;
+    }
+
+    if let Ok(cache) = shell_binary_cache().lock() {
+        if let Some(cached) = cache.get(binary_name) {
+            if is_executable_file(cached) {
+                return Some(cached.clone());
+            }
+        }
+    }
+
+    let output = std::process::Command::new("/bin/zsh")
+        .args(["-lc", &format!("command -v {}", binary_name)])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let resolved = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute() && is_executable_file(path))?;
+
+    if let Ok(mut cache) = shell_binary_cache().lock() {
+        cache.insert(binary_name.to_string(), resolved.clone());
+    }
+
+    Some(resolved)
+}
+
+/// Discovers a runtime binary on `PATH`, common macOS install directories, or login shell fallback.
 pub fn resolve_binary_path(binary_name: &str) -> Option<PathBuf> {
     let trimmed = binary_name.trim();
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
@@ -185,6 +286,64 @@ pub fn resolve_binary_path(binary_name: &str) -> Option<PathBuf> {
         let candidate = dir.join(trimmed);
         if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+    }
+
+    resolve_binary_via_login_shell(trimmed)
+}
+
+fn check_python_has_mlx_lm(python_path: &Path) -> bool {
+    std::process::Command::new(python_path)
+        .args(["-c", "import mlx_lm"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Resolves the MLX server launcher as either `mlx_lm.server` or `python3 -m mlx_lm server`.
+pub fn resolve_mlx_binary_and_args(spec_args: &[String]) -> Option<(PathBuf, Vec<String>)> {
+    if let Some(mlx_server_path) = resolve_binary_path("mlx_lm.server") {
+        return Some((mlx_server_path, spec_args.to_vec()));
+    }
+
+    let mut checked: Vec<PathBuf> = Vec::new();
+    let mut try_python = |python_path: PathBuf| -> Option<(PathBuf, Vec<String>)> {
+        if checked.contains(&python_path) {
+            return None;
+        }
+        checked.push(python_path.clone());
+        if check_python_has_mlx_lm(&python_path) {
+            let mut args = vec!["-m".to_string(), "mlx_lm".to_string(), "server".to_string()];
+            args.extend(spec_args.iter().cloned());
+            Some((python_path, args))
+        } else {
+            None
+        }
+    };
+
+    if let Some(python_path) = resolve_binary_path("python3") {
+        if let Some(found) = try_python(python_path) {
+            return Some(found);
+        }
+    }
+
+    // In GUI apps on macOS, PATH often points at /usr/bin/python3 without mlx_lm;
+    // scan Homebrew, conda, pyenv, and user venv Python installs as fallback.
+    for dir in common_macos_bin_dirs() {
+        let candidate = dir.join("python3");
+        if is_executable_file(&candidate) {
+            if let Some(found) = try_python(candidate) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(shell_python) = resolve_binary_via_login_shell("python3") {
+        if let Some(found) = try_python(shell_python) {
+            return Some(found);
         }
     }
 
@@ -388,11 +547,315 @@ pub fn build_runtime_command_spec(
     }
 }
 
+async fn probe_local_models_endpoint(http_client: &reqwest::Client, base_url: &str) -> bool {
+    let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+    match http_client
+        .get(&models_url)
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn resolve_ollama_host_and_base_url(state: &AppState) -> Result<(String, String), String> {
+    let custom_base_url = {
+        let guard = state
+            .managed_runtime
+            .lock()
+            .map_err(|_| "Managed runtime lock poisoned".to_string())?;
+        guard.as_ref().and_then(|proc| {
+            if proc.status.running && proc.status.backend.as_deref() == Some("ollama") {
+                proc.status.base_url.clone()
+            } else {
+                None
+            }
+        })
+    };
+
+    if let Some(base_url) = custom_base_url {
+        if let Ok(parsed) = url::Url::parse(&base_url) {
+            if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                return Ok((
+                    format!("{}:{}", host, port),
+                    format!("http://{}:{}/v1", host, port),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        "127.0.0.1:11434".to_string(),
+        "http://127.0.0.1:11434/v1".to_string(),
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RuntimePidRecord {
+    pid: u32,
+    backend: String,
+    port: u16,
+}
+
+fn runtime_pid_file_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("runtime.pid"))
+}
+
+fn port_from_base_url(base_url: Option<&str>) -> Option<u16> {
+    let raw = base_url?;
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+}
+
+fn write_runtime_pid_record(app: &AppHandle, record: &RuntimePidRecord) {
+    let Some(path) = runtime_pid_file_path(app) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(record) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn remove_runtime_pid_record(app: &AppHandle, expected_pid: Option<u32>) {
+    let Some(path) = runtime_pid_file_path(app) else {
+        return;
+    };
+    if let Some(pid) = expected_pid {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(record) = serde_json::from_str::<RuntimePidRecord>(&content) {
+                if record.pid != pid {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn ps_command_for_pid(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd)
+    }
+}
+
+fn command_matches_runtime_backend(command_line: &str, backend: &str) -> bool {
+    let lower = command_line.to_ascii_lowercase();
+    match backend {
+        "ollama" => lower.contains("ollama"),
+        "mlx" => lower.contains("mlx_lm"),
+        "llama_cpp" => lower.contains("llama-server"),
+        _ => lower.contains("ollama") || lower.contains("mlx_lm") || lower.contains("llama-server"),
+    }
+}
+
+/// Cleans up an orphaned runtime process left behind by a prior Macchiato session.
+pub fn cleanup_orphaned_runtime_pid(app: &AppHandle) {
+    let Some(pid_path) = runtime_pid_file_path(app) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+
+    if let Ok(record) = serde_json::from_str::<RuntimePidRecord>(&raw) {
+        if let Some(cmd) = ps_command_for_pid(record.pid) {
+            if command_matches_runtime_backend(&cmd, &record.backend) {
+                let pid_str = record.pid.to_string();
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-TERM", &pid_str])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                while ps_command_for_pid(record.pid).is_some()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+
+                if ps_command_for_pid(record.pid).is_some() {
+                    let _ = std::process::Command::new("/bin/kill")
+                        .args(["-KILL", &pid_str])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+
+                emit_runtime_log(
+                    app,
+                    "system",
+                    &format!(
+                        "Cleaned up orphaned {} process (PID {}) from previous run.",
+                        record.backend, record.pid
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&pid_path);
+}
+
+async fn launch_managed_process(
+    app: &AppHandle,
+    state: &AppState,
+    binary_path: PathBuf,
+    display_binary: &str,
+    args: Vec<String>,
+    env_vars: Vec<(String, String)>,
+    status: ManagedRuntimeStatus,
+) -> Result<ManagedRuntimeStatus, String> {
+    stop_existing_runtime(state).await?;
+
+    let mut command = Command::new(&binary_path);
+    command
+        .args(&args)
+        .env("PATH", augmented_path_for_binary(&binary_path))
+        .env("PYTHONUNBUFFERED", "1")
+        .envs(env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("Failed to start {}: {}", display_binary, err))?;
+
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        if let (Some(backend), Some(port)) = (
+            status.backend.as_deref(),
+            port_from_base_url(status.base_url.as_deref()),
+        ) {
+            write_runtime_pid_record(
+                app,
+                &RuntimePidRecord {
+                    pid,
+                    backend: backend.to_string(),
+                    port,
+                },
+            );
+        }
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let run_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_RUNTIME_GEN.store(run_gen, Ordering::SeqCst);
+
+    if let Ok(mut waiter) = runtime_exit_waiter().lock() {
+        *waiter = Some((run_gen, done_rx));
+    }
+
+    {
+        let mut guard = state
+            .managed_runtime
+            .lock()
+            .map_err(|_| "Managed runtime lock poisoned".to_string())?;
+        *guard = Some(ManagedRuntimeProcess {
+            status: status.clone(),
+            shutdown_sender: Some(shutdown_tx),
+        });
+    }
+
+    let tail_lines = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let out_handle = spawn_log_reader(stdout, "stdout", app.clone(), Some(tail_lines.clone()));
+    let err_handle = spawn_log_reader(stderr, "stderr", app.clone(), Some(tail_lines.clone()));
+
+    let app_for_monitor = app.clone();
+    tokio::spawn(async move {
+        let mut was_shutdown = false;
+        let exit_result = tokio::select! {
+            _ = &mut shutdown_rx => {
+                was_shutdown = true;
+                let _ = child.kill().await;
+                child.wait().await
+            }
+            res = child.wait() => res,
+        };
+
+        if let Some(pid) = child_pid {
+            remove_runtime_pid_record(&app_for_monitor, Some(pid));
+        }
+
+        let _ = done_tx.send(());
+
+        if was_shutdown || ACTIVE_RUNTIME_GEN.load(Ordering::SeqCst) != run_gen {
+            return;
+        }
+
+        let _ = timeout(Duration::from_millis(300), async {
+            let _ = tokio::join!(out_handle, err_handle);
+        })
+        .await;
+
+        let error_message = match exit_result {
+            Ok(exit_status) if exit_status.success() => None,
+            Ok(exit_status) => Some(format_runtime_exit_error(&exit_status, &tail_lines)),
+            Err(err) => Some(format!("Failed waiting on local runtime process: {}", err)),
+        };
+
+        if let Some(ref err_msg) = error_message {
+            emit_runtime_log(&app_for_monitor, "system", err_msg, false);
+        }
+
+        let monitor_state = app_for_monitor.state::<AppState>();
+        let updated_status = {
+            if let Ok(mut guard) = monitor_state.managed_runtime.lock() {
+                if let Some(ref mut proc) = *guard {
+                    proc.status.running = false;
+                    proc.status.last_error = error_message;
+                    proc.shutdown_sender = None;
+                    Some(proc.status.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(new_status) = updated_status {
+            let _ = app_for_monitor.emit("runtime-process-status", new_status);
+        }
+    });
+
+    let _ = app.emit("runtime-process-status", status.clone());
+    Ok(status)
+}
+
 #[tauri::command]
 pub fn detect_installed_runtimes() -> InstalledRuntimesReport {
     InstalledRuntimesReport {
         ollama: resolve_binary_path("ollama").is_some(),
-        mlx: resolve_binary_path("mlx_lm.server").is_some(),
+        mlx: resolve_mlx_binary_and_args(&[]).is_some(),
         llama_cpp: resolve_binary_path("llama-server").is_some(),
     }
 }
@@ -426,22 +889,75 @@ pub async fn start_local_runtime(
     state: State<'_, AppState>,
 ) -> Result<ManagedRuntimeStatus, String> {
     let spec = build_runtime_command_spec(&request)?;
-    let binary_path = resolve_binary_path(&spec.binary_name)
-        .ok_or_else(|| install_hint_for_binary(&spec.binary_name))?;
-
-    stop_existing_runtime(&state).await?;
-
-    let active_pull = {
+    let (is_managed_running, active_pull) = {
         let guard = state
             .managed_runtime
             .lock()
             .map_err(|_| "Managed runtime lock poisoned".to_string())?;
-        guard
-            .as_ref()
-            .and_then(|proc| proc.status.pulling_model.clone())
+        match *guard {
+            Some(ref proc) => (proc.status.running, proc.status.pulling_model.clone()),
+            None => (false, None),
+        }
+    };
+    let display_model = resolve_display_model(&request);
+
+    if !is_managed_running {
+        cleanup_orphaned_runtime_pid(&app);
+        if probe_local_models_endpoint(&state.http_client, &spec.base_url).await {
+            emit_runtime_log(
+                &app,
+                "system",
+                &format!(
+                    "Local server is already running at {} — connecting to existing instance.",
+                    spec.base_url
+                ),
+                false,
+            );
+            let status = {
+                let mut guard = state
+                    .managed_runtime
+                    .lock()
+                    .map_err(|_| "Managed runtime lock poisoned".to_string())?;
+                let status = ManagedRuntimeStatus {
+                    running: false,
+                    backend: Some(request.backend.trim().to_string()),
+                    model: Some(display_model),
+                    base_url: Some(spec.base_url.clone()),
+                    command_preview: None,
+                    pulling_model: active_pull,
+                    last_error: None,
+                };
+                *guard = Some(ManagedRuntimeProcess {
+                    status: status.clone(),
+                    shutdown_sender: None,
+                });
+                status
+            };
+            let _ = app.emit("runtime-process-status", status.clone());
+            return Ok(status);
+        }
+    }
+
+    let (binary_path, launch_args, command_preview) = if request.backend.trim() == "mlx" {
+        let (bin, args) = resolve_mlx_binary_and_args(&spec.args)
+            .ok_or_else(|| install_hint_for_binary(&spec.binary_name))?;
+        let is_python = bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n == "python3")
+            .unwrap_or(false);
+        let preview = if is_python {
+            format!("{} {}", bin.display(), args.join(" "))
+        } else {
+            spec.command_preview.clone()
+        };
+        (bin, args, preview)
+    } else {
+        let bin = resolve_binary_path(&spec.binary_name)
+            .ok_or_else(|| install_hint_for_binary(&spec.binary_name))?;
+        (bin, spec.args.clone(), spec.command_preview.clone())
     };
 
-    let display_model = resolve_display_model(&request);
     if let Ok(mut logs) = state.runtime_logs.lock() {
         logs.clear();
     }
@@ -463,105 +979,26 @@ pub async fn start_local_runtime(
     };
     emit_runtime_log(&app, "system", &startup_message, false);
 
-    let mut command = Command::new(&binary_path);
-    command
-        .args(&spec.args)
-        .env("PATH", augmented_path_for_binary(&binary_path))
-        .env("PYTHONUNBUFFERED", "1")
-        .envs(spec.env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("Failed to start {}: {}", spec.binary_name, err))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-    let (done_tx, done_rx) = oneshot::channel::<()>();
-    let run_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::SeqCst);
-    ACTIVE_RUNTIME_GEN.store(run_gen, Ordering::SeqCst);
-
-    if let Ok(mut waiter) = runtime_exit_waiter().lock() {
-        *waiter = Some((run_gen, done_rx));
-    }
-
     let status = ManagedRuntimeStatus {
         running: true,
         backend: Some(request.backend.trim().to_string()),
         model: Some(display_model),
         base_url: Some(spec.base_url.clone()),
-        command_preview: Some(spec.command_preview.clone()),
+        command_preview: Some(command_preview),
         pulling_model: active_pull,
         last_error: None,
     };
 
-    {
-        let mut guard = state
-            .managed_runtime
-            .lock()
-            .map_err(|_| "Managed runtime lock poisoned".to_string())?;
-        *guard = Some(ManagedRuntimeProcess {
-            status: status.clone(),
-            shutdown_sender: Some(shutdown_tx),
-        });
-    }
-
-    let _ = spawn_log_reader(stdout, "stdout", app.clone(), None);
-    let _ = spawn_log_reader(stderr, "stderr", app.clone(), None);
-
-    let app_for_monitor = app.clone();
-    tokio::spawn(async move {
-        let mut was_shutdown = false;
-        let exit_result = tokio::select! {
-            _ = &mut shutdown_rx => {
-                was_shutdown = true;
-                let _ = child.kill().await;
-                child.wait().await
-            }
-            res = child.wait() => res,
-        };
-
-        let _ = done_tx.send(());
-
-        if was_shutdown || ACTIVE_RUNTIME_GEN.load(Ordering::SeqCst) != run_gen {
-            return;
-        }
-
-        let error_message = match exit_result {
-            Ok(exit_status) if exit_status.success() => None,
-            Ok(exit_status) => Some(format!(
-                "Local runtime exited unexpectedly ({}).",
-                exit_status
-            )),
-            Err(err) => Some(format!("Failed waiting on local runtime process: {}", err)),
-        };
-
-        let monitor_state = app_for_monitor.state::<AppState>();
-        let updated_status = {
-            if let Ok(mut guard) = monitor_state.managed_runtime.lock() {
-                if let Some(ref mut proc) = *guard {
-                    proc.status.running = false;
-                    proc.status.last_error = error_message;
-                    proc.shutdown_sender = None;
-                    Some(proc.status.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(new_status) = updated_status {
-            let _ = app_for_monitor.emit("runtime-process-status", new_status);
-        }
-    });
-
-    let _ = app.emit("runtime-process-status", status.clone());
-    Ok(status)
+    launch_managed_process(
+        &app,
+        &state,
+        binary_path,
+        &spec.binary_name,
+        launch_args,
+        spec.env_vars,
+        status,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -570,6 +1007,7 @@ pub async fn stop_local_runtime(
     state: State<'_, AppState>,
 ) -> Result<ManagedRuntimeStatus, String> {
     stop_existing_runtime(&state).await?;
+    cleanup_orphaned_runtime_pid(&app);
 
     let default_status = ManagedRuntimeStatus::default();
     let _ = app.emit("runtime-process-status", default_status.clone());
@@ -585,6 +1023,7 @@ pub async fn pull_ollama_model(
     let validated_model = validate_model_tag(&model)?;
     let ollama_path =
         resolve_binary_path("ollama").ok_or_else(|| install_hint_for_binary("ollama"))?;
+    let (ollama_host, ollama_base_url) = resolve_ollama_host_and_base_url(&state)?;
 
     let status_while_pulling = {
         let mut guard = state
@@ -616,62 +1055,128 @@ pub async fn pull_ollama_model(
         }
     };
     let _ = app.emit("runtime-process-status", status_while_pulling);
-    emit_runtime_log(
-        &app,
-        "system",
-        &format!("Pulling Ollama model '{}'...", validated_model),
-        false,
-    );
 
-    let spawn_result = Command::new(&ollama_path)
-        .arg("pull")
-        .arg(&validated_model)
-        .env("PATH", augmented_path_for_binary(&ollama_path))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
+    let cold_start_result: Result<(), String> =
+        if !probe_local_models_endpoint(&state.http_client, &ollama_base_url).await {
+            emit_runtime_log(
+                &app,
+                "system",
+                &format!(
+                    "Ollama server is not running yet — starting Ollama before pulling '{}'...",
+                    validated_model
+                ),
+                false,
+            );
 
-    let result: Result<String, String> = match spawn_result {
-        Ok(mut child) => {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let tail_lines = Arc::new(Mutex::new(VecDeque::<String>::new()));
+            let serve_env = vec![
+                ("OLLAMA_HOST".to_string(), ollama_host.clone()),
+                ("OLLAMA_FLASH_ATTENTION".to_string(), "1".to_string()),
+                ("OLLAMA_KV_CACHE_TYPE".to_string(), "q8_0".to_string()),
+            ];
+            let serve_status = ManagedRuntimeStatus {
+                running: true,
+                backend: Some("ollama".to_string()),
+                model: Some(validated_model.clone()),
+                base_url: Some(ollama_base_url.clone()),
+                command_preview: Some(format!(
+                "OLLAMA_HOST={} OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve",
+                ollama_host
+            )),
+                pulling_model: Some(validated_model.clone()),
+                last_error: None,
+            };
 
-            let out_handle =
-                spawn_log_reader(stdout, "stdout", app.clone(), Some(tail_lines.clone()));
-            let err_handle =
-                spawn_log_reader(stderr, "stderr", app.clone(), Some(tail_lines.clone()));
+            launch_managed_process(
+                &app,
+                &state,
+                ollama_path.clone(),
+                "ollama",
+                vec!["serve".to_string()],
+                serve_env,
+                serve_status,
+            )
+            .await?;
 
-            let (wait_res, _, _) = tokio::join!(child.wait(), out_handle, err_handle);
-            match wait_res {
-                Ok(exit_status) if exit_status.success() => {
-                    Ok(format!("Pulled Ollama model '{}'.", validated_model))
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !probe_local_models_endpoint(&state.http_client, &ollama_base_url).await {
+                let still_running = state
+                    .managed_runtime
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|proc| proc.status.running))
+                    .unwrap_or(false);
+                if !still_running || Instant::now() >= deadline {
+                    break;
                 }
-                Ok(exit_status) => {
-                    let tail = format_tail_lines(&tail_lines);
-                    if tail.is_empty() {
-                        Err(format!(
-                            "Failed to pull Ollama model '{}' ({}).",
-                            validated_model, exit_status
-                        ))
-                    } else {
-                        Err(format!(
-                            "Failed to pull Ollama model '{}' ({}):\n{}",
-                            validated_model, exit_status, tail
-                        ))
+                sleep(Duration::from_millis(300)).await;
+            }
+            Ok(())
+        } else {
+            Ok(())
+        };
+
+    let result: Result<String, String> = match cold_start_result {
+        Err(err) => Err(err),
+        Ok(()) => {
+            emit_runtime_log(
+                &app,
+                "system",
+                &format!("Pulling Ollama model '{}'...", validated_model),
+                false,
+            );
+
+            let spawn_result = Command::new(&ollama_path)
+                .arg("pull")
+                .arg(&validated_model)
+                .env("PATH", augmented_path_for_binary(&ollama_path))
+                .env("OLLAMA_HOST", &ollama_host)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+
+            match spawn_result {
+                Ok(mut child) => {
+                    let stdout = child.stdout.take();
+                    let stderr = child.stderr.take();
+                    let tail_lines = Arc::new(Mutex::new(VecDeque::<String>::new()));
+
+                    let out_handle =
+                        spawn_log_reader(stdout, "stdout", app.clone(), Some(tail_lines.clone()));
+                    let err_handle =
+                        spawn_log_reader(stderr, "stderr", app.clone(), Some(tail_lines.clone()));
+
+                    let (wait_res, _, _) = tokio::join!(child.wait(), out_handle, err_handle);
+                    match wait_res {
+                        Ok(exit_status) if exit_status.success() => {
+                            Ok(format!("Pulled Ollama model '{}'.", validated_model))
+                        }
+                        Ok(exit_status) => {
+                            let tail = format_tail_lines(&tail_lines);
+                            if tail.is_empty() {
+                                Err(format!(
+                                    "Failed to pull Ollama model '{}' ({}).",
+                                    validated_model, exit_status
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Failed to pull Ollama model '{}' ({}):\n{}",
+                                    validated_model, exit_status, tail
+                                ))
+                            }
+                        }
+                        Err(err) => Err(format!(
+                            "Failed waiting for 'ollama pull {}': {}",
+                            validated_model, err
+                        )),
                     }
                 }
                 Err(err) => Err(format!(
-                    "Failed waiting for 'ollama pull {}': {}",
+                    "Failed to start 'ollama pull {}': {}",
                     validated_model, err
                 )),
             }
         }
-        Err(err) => Err(format!(
-            "Failed to start 'ollama pull {}': {}",
-            validated_model, err
-        )),
     };
 
     let pull_error = result.as_ref().err().cloned();
@@ -694,18 +1199,27 @@ pub async fn pull_ollama_model(
                     ManagedRuntimeStatus::default()
                 }
             }
-            None => ManagedRuntimeStatus::default(),
+            None => {
+                if let Some(ref err_msg) = pull_error {
+                    let status = ManagedRuntimeStatus {
+                        last_error: Some(err_msg.clone()),
+                        ..Default::default()
+                    };
+                    *guard = Some(ManagedRuntimeProcess {
+                        status: status.clone(),
+                        shutdown_sender: None,
+                    });
+                    status
+                } else {
+                    ManagedRuntimeStatus::default()
+                }
+            }
         }
     };
     let _ = app.emit("runtime-process-status", final_status);
     match &result {
         Ok(msg) => emit_runtime_log(&app, "system", msg, false),
-        Err(_) => emit_runtime_log(
-            &app,
-            "system",
-            &format!("Failed to pull Ollama model '{}'.", validated_model),
-            false,
-        ),
+        Err(err) => emit_runtime_log(&app, "system", err, false),
     }
 
     result
@@ -875,6 +1389,33 @@ fn format_tail_lines(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
     tail.lock()
         .map(|buf| buf.iter().cloned().collect::<Vec<String>>().join("\n"))
         .unwrap_or_default()
+}
+
+pub fn format_runtime_exit_error(
+    exit_status: &impl std::fmt::Display,
+    tail_lines: &Arc<Mutex<VecDeque<String>>>,
+) -> String {
+    let raw_tail = format_tail_lines(tail_lines);
+    let recent: Vec<&str> = raw_tail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail_slice = if recent.len() > 3 {
+        &recent[recent.len() - 3..]
+    } else {
+        &recent[..]
+    };
+
+    if tail_slice.is_empty() {
+        format!("Local runtime exited unexpectedly ({}).", exit_status)
+    } else {
+        format!(
+            "Local runtime exited ({}): {}",
+            exit_status,
+            tail_slice.join(" | ")
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1103,5 +1644,85 @@ mod tests {
             ]
         );
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn formats_runtime_exit_error_with_stderr_tail_and_empty_fallback() {
+        let empty_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        assert_eq!(
+            format_runtime_exit_error(&"exit status: 1", &empty_tail),
+            "Local runtime exited unexpectedly (exit status: 1)."
+        );
+
+        let populated_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        let capture = Some(populated_tail.clone());
+        push_tail_line(&capture, "stdout", "Initializing server", false);
+        push_tail_line(&capture, "stderr", "Loading config", false);
+        push_tail_line(&capture, "stderr", "bind 127.0.0.1:11434", false);
+        push_tail_line(&capture, "stderr", "Error: address already in use", false);
+
+        let formatted = format_runtime_exit_error(&"exit status: 1", &populated_tail);
+        assert_eq!(
+            formatted,
+            "Local runtime exited (exit status: 1): [stderr] Loading config | [stderr] bind 127.0.0.1:11434 | [stderr] Error: address already in use"
+        );
+    }
+
+    #[test]
+    fn common_macos_bin_dirs_includes_expected_locations() {
+        let dirs = common_macos_bin_dirs();
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        assert!(dirs.contains(&PathBuf::from(
+            "/Applications/Ollama.app/Contents/Resources"
+        )));
+        assert!(dirs.contains(&PathBuf::from("/opt/miniconda3/bin")));
+        assert!(dirs.contains(&PathBuf::from("/opt/anaconda3/bin")));
+    }
+
+    #[test]
+    fn resolve_binary_path_rejects_invalid_and_non_allowlisted_binaries() {
+        assert!(resolve_binary_path("").is_none());
+        assert!(resolve_binary_path("   ").is_none());
+        assert!(resolve_binary_path("/usr/bin/ollama").is_none());
+        assert!(resolve_binary_path("ollama;echo").is_none());
+        assert!(resolve_binary_path("definitely-nonexistent-binary-macchiato").is_none());
+    }
+
+    #[test]
+    fn matches_runtime_backend_commands_and_rejects_unrelated_processes() {
+        assert!(command_matches_runtime_backend(
+            "/Applications/Ollama.app/Contents/Resources/ollama serve",
+            "ollama"
+        ));
+        assert!(command_matches_runtime_backend(
+            "/opt/homebrew/bin/python3 -m mlx_lm server --model foo",
+            "mlx"
+        ));
+        assert!(command_matches_runtime_backend(
+            "/opt/homebrew/bin/llama-server -m model.gguf",
+            "llama_cpp"
+        ));
+        assert!(!command_matches_runtime_backend(
+            "/usr/sbin/httpd -D FOREGROUND",
+            "ollama"
+        ));
+        assert!(!command_matches_runtime_backend(
+            "/usr/bin/python3 -m http.server 8080",
+            "mlx"
+        ));
+    }
+
+    #[test]
+    fn serializes_and_deserializes_runtime_pid_record() {
+        let record = RuntimePidRecord {
+            pid: 4242,
+            backend: "ollama".to_string(),
+            port: 11434,
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        let parsed: RuntimePidRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, record);
     }
 }

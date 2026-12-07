@@ -162,6 +162,19 @@ pub fn build_chat_once_payload(request: &ChatOnceRequest) -> Value {
     payload
 }
 
+fn localhost_ipv4_fallback(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+    {
+        parsed.set_host(Some("127.0.0.1")).ok()?;
+        Some(parsed.to_string().trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn check_local_runtime(
     base_url: String,
@@ -180,7 +193,32 @@ pub async fn check_local_runtime(
     };
     let models_url = format!("{}/models", normalized);
 
-    let report = match state.http_client.get(&models_url).send().await {
+    let first_attempt = state
+        .http_client
+        .get(&models_url)
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await;
+
+    let response_result = match first_attempt {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            if let Some(ipv4_base) = localhost_ipv4_fallback(&normalized) {
+                let fallback_url = format!("{}/models", ipv4_base);
+                state
+                    .http_client
+                    .get(&fallback_url)
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await
+                    .or(Err(first_err))
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+
+    let report = match response_result {
         Ok(response) if response.status().is_success() => match response.json::<Value>().await {
             Ok(body) => {
                 let models = body
@@ -245,12 +283,30 @@ pub async fn stream_chat_completion(
     let endpoint = format!("{}/chat/completions", validated_base_url);
     let payload = build_chat_completion_payload(&request);
 
-    let response_result = state
+    let first_attempt = state
         .http_client
         .post(&endpoint)
         .json(&payload)
         .send()
         .await;
+
+    let response_result = match first_attempt {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            if let Some(ipv4_base) = localhost_ipv4_fallback(&validated_base_url) {
+                let fallback_endpoint = format!("{}/chat/completions", ipv4_base);
+                state
+                    .http_client
+                    .post(&fallback_endpoint)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .or(Err(first_err))
+            } else {
+                Err(first_err)
+            }
+        }
+    };
 
     let response = match response_result {
         Ok(resp) if resp.status().is_success() => resp,
@@ -359,14 +415,32 @@ pub async fn complete_chat_once(
     let endpoint = format!("{}/chat/completions", validated_base_url);
     let payload = build_chat_once_payload(&request);
 
-    let response = state
+    let first_attempt = state
         .http_client
         .post(&endpoint)
         .timeout(std::time::Duration::from_secs(30))
         .json(&payload)
         .send()
-        .await
-        .map_err(|err| format!("Failed to connect to local runtime: {}", err))?;
+        .await;
+
+    let response = match first_attempt {
+        Ok(resp) => resp,
+        Err(first_err) => {
+            if let Some(ipv4_base) = localhost_ipv4_fallback(&validated_base_url) {
+                let fallback_endpoint = format!("{}/chat/completions", ipv4_base);
+                state
+                    .http_client
+                    .post(&fallback_endpoint)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|_| format!("Failed to connect to local runtime: {}", first_err))?
+            } else {
+                return Err(format!("Failed to connect to local runtime: {}", first_err));
+            }
+        }
+    };
 
     if !response.status().is_success() {
         let status = response.status();
