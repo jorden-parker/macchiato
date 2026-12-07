@@ -16,7 +16,12 @@
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "llm:pull:work": "ollama pull qwen3-coder:30b",
+    "llm:pull:personal": "ollama pull qwen2.5-coder:7b",
+    "llm:ollama": "OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve",
+    "llm:mlx": "mlx_lm.server --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --host 127.0.0.1 --port 8080",
+    "llm:llama": "test -n \"$LLAMA_MODEL_PATH\" && llama-server -m \"$LLAMA_MODEL_PATH\" --host 127.0.0.1 --port 8080 -c 32768 --cache-reuse 256 || (echo 'Set LLAMA_MODEL_PATH=/path/to/model.gguf first' && exit 1)"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

@@ -56,6 +56,35 @@ export interface RuntimeHealthReport {
   error: string | null;
 }
 
+export interface InstalledRuntimesReport {
+  ollama: boolean;
+  mlx: boolean;
+  llamaCpp: boolean;
+}
+
+export interface ManagedRuntimeStatus {
+  running: boolean;
+  backend: string | null;
+  model: string | null;
+  baseUrl: string | null;
+  commandPreview: string | null;
+  pullingModel: string | null;
+  lastError: string | null;
+}
+
+export interface RuntimeStatusSnapshot {
+  status: ManagedRuntimeStatus;
+  logs: string[];
+}
+
+export interface RuntimeLaunchRequest {
+  backend: RuntimeBackend;
+  model: string;
+  port: number;
+  contextWindow: number;
+  modelPath?: string;
+}
+
 export interface HardwareProfile {
   id: string;
   label: string;
@@ -82,6 +111,7 @@ export interface RuntimeConfig {
   backend: RuntimeBackend;
   adaptiveThinking: boolean;
   autoDiagnostics: boolean;
+  llamaModelPath?: string;
 }
 
 export interface MemoryEntry {

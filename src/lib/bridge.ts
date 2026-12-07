@@ -9,6 +9,8 @@ import type {
   FileEditOperation,
   FileSnapshot,
   FileTreeEntry,
+  InstalledRuntimesReport,
+  ManagedRuntimeStatus,
   MemoryCategory,
   MemoryEntry,
   MemoryScope,
@@ -17,6 +19,8 @@ import type {
   RunningServerInfo,
   RuntimeBackend,
   RuntimeHealthReport,
+  RuntimeLaunchRequest,
+  RuntimeStatusSnapshot,
   StoredSession,
   WorkspaceSessionsSnapshot,
 } from "../types/studio";
@@ -54,6 +58,11 @@ export interface DevServerUrlEvent {
 
 export interface DevServerExitedEvent {
   serverId: string;
+}
+
+export interface RuntimeLogEvent {
+  stream: string;
+  line: string;
 }
 
 export function isTauriEnvironment(): boolean {
@@ -191,6 +200,26 @@ export function runWorkspaceCommand(
 
 export function checkLocalRuntime(baseUrl: string): Promise<RuntimeHealthReport> {
   return invoke<RuntimeHealthReport>("check_local_runtime", { baseUrl });
+}
+
+export function detectInstalledRuntimes(): Promise<InstalledRuntimesReport> {
+  return invoke<InstalledRuntimesReport>("detect_installed_runtimes");
+}
+
+export function getLocalRuntimeStatus(): Promise<RuntimeStatusSnapshot> {
+  return invoke<RuntimeStatusSnapshot>("get_local_runtime_status");
+}
+
+export function startLocalRuntime(request: RuntimeLaunchRequest): Promise<ManagedRuntimeStatus> {
+  return invoke<ManagedRuntimeStatus>("start_local_runtime", { request });
+}
+
+export function stopLocalRuntime(): Promise<ManagedRuntimeStatus> {
+  return invoke<ManagedRuntimeStatus>("stop_local_runtime");
+}
+
+export function pullOllamaModel(model: string): Promise<string> {
+  return invoke<string>("pull_ollama_model", { model });
 }
 
 export function streamChatCompletion(request: {
@@ -334,4 +363,16 @@ export function listenToDevServerExits(
   handler: (payload: DevServerExitedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<DevServerExitedEvent>("dev-server-exited", (event) => handler(event.payload));
+}
+
+export function listenToRuntimeLogs(
+  handler: (payload: RuntimeLogEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<RuntimeLogEvent>("runtime-process-log", (event) => handler(event.payload));
+}
+
+export function listenToRuntimeStatus(
+  handler: (payload: ManagedRuntimeStatus) => void,
+): Promise<UnlistenFn> {
+  return listen<ManagedRuntimeStatus>("runtime-process-status", (event) => handler(event.payload));
 }

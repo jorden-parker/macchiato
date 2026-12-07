@@ -1,7 +1,28 @@
-import { Brain, Plus, RefreshCw, Shield, Trash2, X } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
-import { HARDWARE_PROFILES, createRuntimeConfigFromProfile } from "../lib/profiles";
+import {
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  Play,
+  Plus,
+  RefreshCw,
+  Shield,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import {
+  HARDWARE_PROFILES,
+  buildRuntimeLaunchCommand,
+  createRuntimeConfigFromProfile,
+} from "../lib/profiles";
 import type {
+  InstalledRuntimesReport,
+  ManagedRuntimeStatus,
   MemoryCategory,
   MemoryEntry,
   MemoryScope,
@@ -16,10 +37,20 @@ interface SettingsDialogProps {
   runtimeConfig: RuntimeConfig;
   runtimeHealth: RuntimeHealthReport | null;
   isCheckingHealth: boolean;
+  installedRuntimes?: InstalledRuntimesReport | null;
+  managedRuntime?: ManagedRuntimeStatus | null;
+  runtimeLogs?: string[];
+  isStartingRuntime?: boolean;
+  isPullingModel?: boolean;
+  runtimeActionMessage?: string | null;
+  runtimeActionError?: string | null;
   memories: MemorySnapshot | null;
   hasWorkspace: boolean;
   onChangeConfig: (next: RuntimeConfig) => void;
   onRefreshHealth: (baseUrl?: string) => void;
+  onStartLocalRuntime?: () => void | Promise<void>;
+  onStopLocalRuntime?: () => void | Promise<void>;
+  onPullOllamaModel?: () => void | Promise<void>;
   onSaveMemory: (
     scope: MemoryScope,
     category: MemoryCategory,
@@ -50,10 +81,20 @@ export function SettingsDialog({
   runtimeConfig,
   runtimeHealth,
   isCheckingHealth,
+  installedRuntimes = null,
+  managedRuntime = null,
+  runtimeLogs = [],
+  isStartingRuntime = false,
+  isPullingModel = false,
+  runtimeActionMessage = null,
+  runtimeActionError = null,
   memories,
   hasWorkspace,
   onChangeConfig,
   onRefreshHealth,
+  onStartLocalRuntime,
+  onStopLocalRuntime,
+  onPullOllamaModel,
   onSaveMemory,
   onDeleteMemory,
   onClose,
@@ -61,6 +102,7 @@ export function SettingsDialog({
   const endpointInputId = useId();
   const backendSelectId = useId();
   const modelInputId = useId();
+  const ggufPathInputId = useId();
   const contextWindowInputId = useId();
   const maxTokensInputId = useId();
   const temperatureInputId = useId();
@@ -73,10 +115,63 @@ export function SettingsDialog({
   const [memoryContent, setMemoryContent] = useState("");
   const [isSavingMemory, setIsSavingMemory] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [copiedCommand, setCopiedCommand] = useState(false);
+  const [showRuntimeLogs, setShowRuntimeLogs] = useState(false);
+  const copiedTimeoutRef = useRef<number | null>(null);
+  const prevLogCountRef = useRef(runtimeLogs.length);
+  const logOutputRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    if (isStartingRuntime || isPullingModel) {
+      setShowRuntimeLogs(true);
+    }
+  }, [isStartingRuntime, isPullingModel]);
+
+  useEffect(() => {
+    if (
+      runtimeLogs.length > 0 &&
+      prevLogCountRef.current === 0 &&
+      (runtimeActionMessage || runtimeActionError || managedRuntime?.running)
+    ) {
+      setShowRuntimeLogs(true);
+    }
+    prevLogCountRef.current = runtimeLogs.length;
+  }, [runtimeLogs.length, runtimeActionMessage, runtimeActionError, managedRuntime?.running]);
+
+  useEffect(() => {
+    if (showRuntimeLogs && runtimeLogs.length > 0 && logOutputRef.current) {
+      logOutputRef.current.scrollTop = logOutputRef.current.scrollHeight;
+    }
+  }, [showRuntimeLogs, runtimeLogs.length]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimeoutRef.current !== null) {
+        window.clearTimeout(copiedTimeoutRef.current);
+      }
+    };
+  }, []);
 
   if (!isOpen) {
     return null;
   }
+
+  const launchCommand = buildRuntimeLaunchCommand(runtimeConfig);
+  const displayRuntimeError = runtimeActionError ?? managedRuntime?.lastError ?? null;
+
+  const handleCopyLaunchCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(launchCommand);
+      setCopiedCommand(true);
+      if (copiedTimeoutRef.current !== null) {
+        window.clearTimeout(copiedTimeoutRef.current);
+      }
+      copiedTimeoutRef.current = window.setTimeout(() => {
+        setCopiedCommand(false);
+        copiedTimeoutRef.current = null;
+      }, 1800);
+    } catch {}
+  };
 
   const effectiveScope: MemoryScope = hasWorkspace ? memoryScope : "global";
   const projectMemories = memories?.project ?? [];
@@ -394,6 +489,172 @@ export function SettingsDialog({
                 />
               </label>
             </div>
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-amber-200/15 bg-[#120f0d] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                <Terminal className="h-3.5 w-3.5" />
+                Local Model Runtime Launcher
+              </div>
+              {installedRuntimes && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { key: "ollama", label: "Ollama", installed: installedRuntimes.ollama },
+                      { key: "mlx", label: "Pure MLX", installed: installedRuntimes.mlx },
+                      {
+                        key: "llamaCpp",
+                        label: "llama.cpp",
+                        installed: installedRuntimes.llamaCpp,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <span
+                      key={item.key}
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                        item.installed
+                          ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-300"
+                          : "border-amber-100/10 bg-[#100d0b] text-stone-500"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          item.installed ? "bg-emerald-400" : "bg-stone-600"
+                        }`}
+                      />
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {runtimeConfig.backend === "llama_cpp" && (
+              <div>
+                <label
+                  htmlFor={ggufPathInputId}
+                  className="mb-1 block text-xs font-medium text-stone-300"
+                >
+                  GGUF Model Path
+                </label>
+                <input
+                  id={ggufPathInputId}
+                  type="text"
+                  value={runtimeConfig.llamaModelPath ?? ""}
+                  onChange={(event) =>
+                    onChangeConfig({
+                      ...runtimeConfig,
+                      llamaModelPath: event.target.value,
+                    })
+                  }
+                  placeholder="/path/to/qwen3-coder-30b.gguf"
+                  className="w-full rounded-lg border border-amber-100/15 bg-[#100d0b] px-3 py-2 font-mono text-xs text-amber-50 placeholder:text-stone-500 outline-none focus:border-amber-400/60"
+                />
+              </div>
+            )}
+
+            <div>
+              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-stone-300">
+                <span>Launch Command</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLaunchCommand()}
+                  className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-amber-300 transition hover:bg-amber-500/10 hover:text-amber-200"
+                >
+                  {copiedCommand ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-300" />
+                      <span className="text-emerald-300">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-amber-100/10 bg-[#100d0b] px-3 py-2 font-mono text-[11px] text-amber-100/90">
+                <code className="whitespace-nowrap">{launchCommand}</code>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {managedRuntime?.running ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void onStopLocalRuntime?.()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Stop Server
+                    </button>
+                    <span className="text-[11px] text-emerald-300">
+                      Running {managedRuntime.backend ?? runtimeConfig.backend}
+                      {managedRuntime.baseUrl ? ` on ${managedRuntime.baseUrl}` : ""}
+                    </span>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={runtimeConfig.backend === "openai_compatible" || isStartingRuntime}
+                    onClick={() => void onStartLocalRuntime?.()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-[#16110d] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                    {isStartingRuntime ? "Starting..." : "Start Server"}
+                  </button>
+                )}
+
+                {runtimeConfig.backend === "ollama" && (
+                  <button
+                    type="button"
+                    disabled={isPullingModel}
+                    onClick={() => void onPullOllamaModel?.()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200/20 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    {isPullingModel ? "Pulling..." : "Pull Model"}
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowRuntimeLogs((previous) => !previous)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-stone-400 transition hover:bg-amber-100/5 hover:text-amber-200"
+              >
+                {showRuntimeLogs ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+                Runtime Logs{runtimeLogs.length > 0 ? ` (${runtimeLogs.length})` : ""}
+              </button>
+            </div>
+
+            {runtimeActionMessage && (
+              <div className="text-[11px] text-emerald-300">{runtimeActionMessage}</div>
+            )}
+            {displayRuntimeError && (
+              <div className="whitespace-pre-wrap text-[11px] text-rose-300">
+                {displayRuntimeError}
+              </div>
+            )}
+
+            {showRuntimeLogs && (
+              <pre
+                ref={logOutputRef}
+                className="max-h-36 overflow-y-auto rounded-lg border border-amber-100/10 bg-[#0d0a08] p-2.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-stone-300"
+              >
+                {runtimeLogs.length > 0
+                  ? runtimeLogs.join("\n")
+                  : "No runtime process logs yet. Start a local server or pull an Ollama model to stream output."}
+              </pre>
+            )}
           </div>
 
           <div className="space-y-3 rounded-xl border border-amber-200/15 bg-[#120f0d] p-3">

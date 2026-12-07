@@ -13,7 +13,9 @@
 - **Rust** toolchain (`rustup` / `cargo`) for Tauri v2
 - A local LLM server (default: [Ollama](https://ollama.com))
 
-### 1. Pull a Local Coding Model
+### 1. Pull & Start a Local Coding Model
+
+You can manage your local model server directly inside **Macchiato → Settings → Local Runtime & Security** using the one-click **Local Model Runtime Launcher** (which detects installed runtimes, lets you **Start / Stop Server**, **Pull Model** for Ollama, and inspect live server logs), or use the `pnpm llm:*` scripts from your terminal.
 
 Choose the profile matching your Mac:
 
@@ -22,7 +24,8 @@ Choose the profile matching your Mac:
 Fast 7B coding model with a 16K context window (`qwen2.5-coder:7b`):
 
 ```bash
-ollama pull qwen2.5-coder:7b
+pnpm llm:pull:personal
+pnpm llm:ollama
 ```
 
 #### M4 Pro (48GB) — Work
@@ -30,10 +33,11 @@ ollama pull qwen2.5-coder:7b
 30B MoE coding model with a 64K context window (`qwen3-coder:30b`):
 
 ```bash
-ollama pull qwen3-coder:30b
+pnpm llm:pull:work
+pnpm llm:ollama
 ```
 
-Make sure Ollama is running on `http://localhost:11434`.
+`pnpm llm:ollama` starts Ollama on `http://127.0.0.1:11434` with Flash Attention and `q8_0` KV cache enabled.
 
 ### 2. Install Dependencies & Run Macchiato
 
@@ -56,9 +60,15 @@ pnpm test
 
 ---
 
-## Switching to `mlx_lm.server` or `llama-server`
+## Local Runtime & `mlx_lm.server` / `llama-server`
 
-Macchiato includes built-in hardware profiles in **Settings → Local Runtime & Security** for direct local servers running on `http://localhost:8080/v1`:
+Macchiato includes built-in hardware profiles and a **Local Model Runtime Launcher** in **Settings → Local Runtime & Security**:
+
+- **Installed Runtime Detection**: Automatically detects `ollama`, `mlx_lm.server`, and `llama-server` on your Mac.
+- **Start / Stop Server**: Launches or stops the selected loopback-bound (`127.0.0.1`) runtime right from the Settings dialog with live streaming logs.
+- **Pull Model (Ollama)**: Pulls the configured Ollama model directly without leaving the app.
+
+If you prefer running direct local servers on `http://127.0.0.1:8080/v1` from a terminal:
 
 ### Pure MLX (`mlx_lm.server`)
 
@@ -66,20 +76,20 @@ For peak Apple Silicon throughput using 4-bit MLX models:
 
 ```bash
 pip install mlx-lm
-mlx_lm.server --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --port 8080
+pnpm llm:mlx
 ```
 
-Select the **Pure MLX Server** profile in Settings (`http://localhost:8080/v1`).
+Or run `mlx_lm.server --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --host 127.0.0.1 --port 8080` and select the **Pure MLX Server** profile in Settings (`http://localhost:8080/v1`).
 
 ### llama.cpp (`llama-server`)
 
 For custom GGUF quantizations:
 
 ```bash
-llama-server -m /path/to/qwen3-coder-30b.gguf --port 8080 -c 32768
+LLAMA_MODEL_PATH=/path/to/qwen3-coder-30b.gguf pnpm llm:llama
 ```
 
-Select the **llama.cpp Server** profile in Settings (`http://localhost:8080/v1`), or customize the model tag, context window, max tokens, and temperature directly in the dialog.
+Or set the GGUF model path in **Settings → Local Runtime & Security** under the **llama.cpp Server** profile (`http://localhost:8080/v1`) to start `llama-server` with one click, and customize the model tag, context window, max tokens, and temperature directly in the dialog.
 
 ---
 

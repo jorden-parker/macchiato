@@ -1,6 +1,7 @@
 mod llm;
 mod memory;
 mod preview;
+mod runtime;
 mod security;
 mod server;
 mod session;
@@ -9,6 +10,7 @@ mod tools;
 mod workspace;
 
 use state::AppState;
+use tauri::Manager;
 
 #[tauri::command]
 fn assess_command_safety(command: String) -> security::CommandSafetyAssessment {
@@ -45,6 +47,11 @@ pub fn run() {
             llm::stream_chat_completion,
             llm::cancel_chat_stream,
             llm::complete_chat_once,
+            runtime::detect_installed_runtimes,
+            runtime::get_local_runtime_status,
+            runtime::start_local_runtime,
+            runtime::stop_local_runtime,
+            runtime::pull_ollama_model,
             server::start_dev_server,
             server::stop_dev_server,
             server::list_running_servers,
@@ -64,6 +71,14 @@ pub fn run() {
             preview::close_preview_browser,
             assess_command_safety,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    let state = window.state::<AppState>();
+                    runtime::shutdown_managed_runtime_on_exit(&state);
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running Macchiato");
 }

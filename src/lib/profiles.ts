@@ -179,6 +179,11 @@ export function normalizeRuntimeConfig(
       ? raw.backend
       : inferBackendFromConfig(requestedProfileId, baseUrl);
 
+  const llamaModelPath =
+    typeof raw.llamaModelPath === "string" && raw.llamaModelPath.trim().length > 0
+      ? raw.llamaModelPath.trim()
+      : undefined;
+
   return {
     profileId: baseDefaults.profileId,
     baseUrl,
@@ -190,5 +195,41 @@ export function normalizeRuntimeConfig(
     backend,
     adaptiveThinking,
     autoDiagnostics,
+    ...(llamaModelPath ? { llamaModelPath } : {}),
   };
+}
+
+export function extractPortFromBaseUrl(baseUrl: string, backend: RuntimeBackend): number {
+  const defaultPort = backend === "ollama" ? 11434 : 8080;
+
+  try {
+    const parsed = new URL(baseUrl.trim());
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+        return port;
+      }
+    }
+  } catch {
+    return defaultPort;
+  }
+
+  return defaultPort;
+}
+
+export function buildRuntimeLaunchCommand(config: RuntimeConfig): string {
+  const port = extractPortFromBaseUrl(config.baseUrl, config.backend);
+
+  switch (config.backend) {
+    case "ollama":
+      return `OLLAMA_HOST=127.0.0.1:${port} OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve`;
+    case "mlx":
+      return `mlx_lm.server --model ${config.model} --host 127.0.0.1 --port ${port}`;
+    case "llama_cpp": {
+      const modelPath = config.llamaModelPath?.trim() || "/path/to/model.gguf";
+      return `llama-server -m ${modelPath} --host 127.0.0.1 --port ${port} -c ${config.contextWindow} --cache-reuse 256`;
+    }
+    case "openai_compatible":
+      return `# Start your local OpenAI-compatible server on ${config.baseUrl}`;
+  }
 }

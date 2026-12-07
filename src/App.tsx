@@ -11,6 +11,8 @@ import {
   completeChatOnce,
   deleteMemory,
   deleteWorkspaceSession,
+  detectInstalledRuntimes,
+  getLocalRuntimeStatus,
   isTauriEnvironment,
   listEditSnapshots,
   listMemories,
@@ -19,15 +21,20 @@ import {
   listenToDevServerExits,
   listenToDevServerLogs,
   listenToDevServerUrls,
+  listenToRuntimeLogs,
+  listenToRuntimeStatus,
   loadWorkspaceSession,
   pickWorkspaceFolder,
+  pullOllamaModel,
   readWorkspaceFile,
   restoreEditSnapshot,
   saveMemory,
   saveWorkspaceSession,
   setWorkspacePath,
   startDevServer,
+  startLocalRuntime,
   stopDevServer,
+  stopLocalRuntime,
 } from "./lib/bridge";
 import {
   compactConversationTurns,
@@ -35,13 +42,19 @@ import {
   deriveSessionTitle,
 } from "./lib/context";
 import { composeSystemPrompt } from "./lib/playbooks";
-import { createRuntimeConfigFromProfile, normalizeRuntimeConfig } from "./lib/profiles";
+import {
+  createRuntimeConfigFromProfile,
+  extractPortFromBaseUrl,
+  normalizeRuntimeConfig,
+} from "./lib/profiles";
 import type {
   ApprovalMode,
   ChatTurn,
   ConversationCheckpoint,
   FileSnapshot,
   FileTreeEntry,
+  InstalledRuntimesReport,
+  ManagedRuntimeStatus,
   MascotMood,
   MemoryCategory,
   MemoryScope,
@@ -105,6 +118,15 @@ export function App() {
   const [serverLogs, setServerLogs] = useState<
     Array<{ serverId: string; stream: "stdout" | "stderr"; line: string }>
   >([]);
+
+  const [installedRuntimes, setInstalledRuntimes] = useState<InstalledRuntimesReport | null>(null);
+  const [managedRuntime, setManagedRuntime] = useState<ManagedRuntimeStatus | null>(null);
+  const [runtimeLogs, setRuntimeLogs] = useState<string[]>([]);
+  const [isStartingRuntime, setIsStartingRuntime] = useState(false);
+  const [isPullingModel, setIsPullingModel] = useState(false);
+  const [runtimeActionMessage, setRuntimeActionMessage] = useState<string | null>(null);
+  const [runtimeActionError, setRuntimeActionError] = useState<string | null>(null);
+  const runtimeTimersRef = useRef<number[]>([]);
 
   const refreshRuntimeHealth = useCallback(async (targetUrl: string) => {
     if (!isTauriEnvironment()) {
@@ -253,6 +275,64 @@ export function App() {
       unlistenLogs?.();
       unlistenUrls?.();
       unlistenExits?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+
+    let cancelled = false;
+    let unlistenRuntimeLogs: (() => void) | null = null;
+    let unlistenRuntimeStatus: (() => void) | null = null;
+
+    detectInstalledRuntimes()
+      .then((report) => {
+        if (!cancelled) {
+          setInstalledRuntimes(report);
+        }
+      })
+      .catch(() => {});
+
+    getLocalRuntimeStatus()
+      .then((snap) => {
+        if (!cancelled) {
+          setManagedRuntime(snap.status);
+          setRuntimeLogs(snap.logs);
+        }
+      })
+      .catch(() => {});
+
+    Promise.all([
+      listenToRuntimeLogs((payload) => {
+        setRuntimeLogs((previous) =>
+          [...previous, `[${payload.stream}] ${payload.line}`].slice(-160),
+        );
+      }),
+      listenToRuntimeStatus((payload) => {
+        setManagedRuntime(payload);
+      }),
+    ])
+      .then(([logsOff, statusOff]) => {
+        if (cancelled) {
+          logsOff();
+          statusOff();
+          return;
+        }
+        unlistenRuntimeLogs = logsOff;
+        unlistenRuntimeStatus = statusOff;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenRuntimeLogs?.();
+      unlistenRuntimeStatus?.();
+      for (const timerId of runtimeTimersRef.current) {
+        window.clearTimeout(timerId);
+      }
+      runtimeTimersRef.current = [];
     };
   }, []);
 
@@ -587,6 +667,94 @@ export function App() {
     setRunningServers((previous) => previous.filter((server) => server.id !== serverId));
   };
 
+  const clearScheduledRuntimeTimers = useCallback(() => {
+    for (const timerId of runtimeTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    runtimeTimersRef.current = [];
+  }, []);
+
+  const handleStartLocalRuntime = useCallback(async () => {
+    setRuntimeActionMessage(null);
+    setRuntimeActionError(null);
+    clearScheduledRuntimeTimers();
+
+    if (!isTauriEnvironment()) {
+      setRuntimeActionError("Launching local runtimes requires the Macchiato desktop app.");
+      return;
+    }
+
+    setIsStartingRuntime(true);
+    setRuntimeLogs([]);
+    try {
+      const targetBaseUrl = runtimeConfig.baseUrl;
+      const status = await startLocalRuntime({
+        backend: runtimeConfig.backend,
+        model: runtimeConfig.model,
+        port: extractPortFromBaseUrl(targetBaseUrl, runtimeConfig.backend),
+        contextWindow: runtimeConfig.contextWindow,
+        modelPath: runtimeConfig.llamaModelPath,
+      });
+      setManagedRuntime(status);
+      setRuntimeActionMessage("Local runtime started. Waiting for health check...");
+      for (const delay of [900, 2500, 5000]) {
+        const timerId = window.setTimeout(() => {
+          void refreshRuntimeHealth(targetBaseUrl);
+        }, delay);
+        runtimeTimersRef.current.push(timerId);
+      }
+    } catch (err) {
+      setRuntimeActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsStartingRuntime(false);
+    }
+  }, [clearScheduledRuntimeTimers, refreshRuntimeHealth, runtimeConfig]);
+
+  const handleStopLocalRuntime = useCallback(async () => {
+    setRuntimeActionMessage(null);
+    setRuntimeActionError(null);
+    clearScheduledRuntimeTimers();
+
+    if (!isTauriEnvironment()) {
+      setRuntimeActionError("Stopping local runtimes requires the Macchiato desktop app.");
+      return;
+    }
+
+    try {
+      const status = await stopLocalRuntime();
+      setManagedRuntime(status);
+      setRuntimeActionMessage("Local runtime stopped.");
+      const targetBaseUrl = runtimeConfig.baseUrl;
+      const timerId = window.setTimeout(() => {
+        void refreshRuntimeHealth(targetBaseUrl);
+      }, 400);
+      runtimeTimersRef.current.push(timerId);
+    } catch (err) {
+      setRuntimeActionError(err instanceof Error ? err.message : String(err));
+    }
+  }, [clearScheduledRuntimeTimers, refreshRuntimeHealth, runtimeConfig.baseUrl]);
+
+  const handlePullOllamaModel = useCallback(async () => {
+    setRuntimeActionMessage(null);
+    setRuntimeActionError(null);
+
+    if (!isTauriEnvironment()) {
+      setRuntimeActionError("Pulling Ollama models requires the Macchiato desktop app.");
+      return;
+    }
+
+    setIsPullingModel(true);
+    try {
+      const result = await pullOllamaModel(runtimeConfig.model);
+      setRuntimeActionMessage(result);
+      await refreshRuntimeHealth(runtimeConfig.baseUrl);
+    } catch (err) {
+      setRuntimeActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsPullingModel(false);
+    }
+  }, [refreshRuntimeHealth, runtimeConfig.baseUrl, runtimeConfig.model]);
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#12100e] text-[#f5efe8]">
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-amber-100/10 bg-[#14110f] px-2.5 text-[11px] font-medium tracking-wide text-amber-200/75 select-none">
@@ -689,10 +857,20 @@ export function App() {
         runtimeConfig={runtimeConfig}
         runtimeHealth={runtimeHealth}
         isCheckingHealth={isCheckingHealth}
+        installedRuntimes={installedRuntimes}
+        managedRuntime={managedRuntime}
+        runtimeLogs={runtimeLogs}
+        isStartingRuntime={isStartingRuntime}
+        isPullingModel={isPullingModel}
+        runtimeActionMessage={runtimeActionMessage}
+        runtimeActionError={runtimeActionError}
         memories={memories}
         hasWorkspace={Boolean(stack)}
         onChangeConfig={setRuntimeConfig}
         onRefreshHealth={(url) => void refreshRuntimeHealth(url ?? runtimeConfig.baseUrl)}
+        onStartLocalRuntime={handleStartLocalRuntime}
+        onStopLocalRuntime={handleStopLocalRuntime}
+        onPullOllamaModel={handlePullOllamaModel}
         onSaveMemory={handleSaveMemory}
         onDeleteMemory={handleDeleteMemory}
         onClose={() => setIsSettingsOpen(false)}

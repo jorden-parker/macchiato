@@ -27,12 +27,31 @@ pub struct ManagedServerProcess {
     pub shutdown_sender: Option<oneshot::Sender<()>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedRuntimeStatus {
+    pub running: bool,
+    pub backend: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub command_preview: Option<String>,
+    pub pulling_model: Option<String>,
+    pub last_error: Option<String>,
+}
+
+pub struct ManagedRuntimeProcess {
+    pub status: ManagedRuntimeStatus,
+    pub shutdown_sender: Option<oneshot::Sender<()>>,
+}
+
 pub struct AppState {
     pub workspace_root: Mutex<Option<PathBuf>>,
     pub edit_snapshots: Mutex<Vec<FileSnapshot>>,
     pub active_streams: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub running_servers: Mutex<HashMap<String, ManagedServerProcess>>,
     pub server_logs: Mutex<HashMap<String, VecDeque<String>>>,
+    pub managed_runtime: Mutex<Option<ManagedRuntimeProcess>>,
+    pub runtime_logs: Mutex<VecDeque<String>>,
     pub http_client: reqwest::Client,
 }
 
@@ -49,6 +68,8 @@ impl Default for AppState {
             active_streams: Mutex::new(HashMap::new()),
             running_servers: Mutex::new(HashMap::new()),
             server_logs: Mutex::new(HashMap::new()),
+            managed_runtime: Mutex::new(None),
+            runtime_logs: Mutex::new(VecDeque::new()),
             http_client,
         }
     }

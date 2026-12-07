@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildRuntimeLaunchCommand,
   createRuntimeConfigFromProfile,
+  extractPortFromBaseUrl,
   HARDWARE_PROFILES,
   inferBackendFromConfig,
   normalizeRuntimeConfig,
@@ -192,5 +194,74 @@ describe("normalizeRuntimeConfig", () => {
     });
 
     expect(migrated).toEqual(createRuntimeConfigFromProfile("m4-pro-48gb"));
+  });
+
+  it("preserves trimmed llamaModelPath and drops empty or whitespace values", () => {
+    const withPath = normalizeRuntimeConfig({
+      profileId: "llama-cpp-server",
+      llamaModelPath: "  /Users/dev/models/qwen3-coder.gguf  ",
+    });
+    expect(withPath.llamaModelPath).toBe("/Users/dev/models/qwen3-coder.gguf");
+
+    const withBlankPath = normalizeRuntimeConfig({
+      profileId: "llama-cpp-server",
+      llamaModelPath: "   ",
+    });
+    expect(withBlankPath.llamaModelPath).toBeUndefined();
+  });
+});
+
+describe("extractPortFromBaseUrl", () => {
+  it("parses valid ports in range 1024..=65535", () => {
+    expect(extractPortFromBaseUrl("http://localhost:11434/v1", "ollama")).toBe(11434);
+    expect(extractPortFromBaseUrl("http://127.0.0.1:9000/v1", "mlx")).toBe(9000);
+    expect(extractPortFromBaseUrl("http://localhost:1024/v1", "llama_cpp")).toBe(1024);
+    expect(extractPortFromBaseUrl("http://localhost:65535/v1", "openai_compatible")).toBe(65535);
+  });
+
+  it("falls back to backend defaults for missing, out-of-range, or invalid URLs", () => {
+    expect(extractPortFromBaseUrl("http://localhost/v1", "ollama")).toBe(11434);
+    expect(extractPortFromBaseUrl("http://localhost/v1", "mlx")).toBe(8080);
+    expect(extractPortFromBaseUrl("http://localhost:80/v1", "llama_cpp")).toBe(8080);
+    expect(extractPortFromBaseUrl("http://localhost:1023/v1", "ollama")).toBe(11434);
+    expect(extractPortFromBaseUrl("not-a-url", "ollama")).toBe(11434);
+    expect(extractPortFromBaseUrl("not-a-url", "openai_compatible")).toBe(8080);
+  });
+});
+
+describe("buildRuntimeLaunchCommand", () => {
+  it("builds loopback-safe launch commands for all 4 backends", () => {
+    const ollamaConfig = createRuntimeConfigFromProfile("m4-pro-48gb");
+    expect(buildRuntimeLaunchCommand(ollamaConfig)).toBe(
+      "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve",
+    );
+
+    const mlxConfig = createRuntimeConfigFromProfile("mlx-local-server");
+    expect(buildRuntimeLaunchCommand(mlxConfig)).toBe(
+      "mlx_lm.server --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --host 127.0.0.1 --port 8080",
+    );
+
+    const llamaDefaultConfig = createRuntimeConfigFromProfile("llama-cpp-server");
+    expect(buildRuntimeLaunchCommand(llamaDefaultConfig)).toBe(
+      "llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080 -c 32768 --cache-reuse 256",
+    );
+
+    const llamaCustomConfig = {
+      ...llamaDefaultConfig,
+      baseUrl: "http://127.0.0.1:9090/v1",
+      llamaModelPath: "  /models/qwen3-30b.gguf  ",
+    };
+    expect(buildRuntimeLaunchCommand(llamaCustomConfig)).toBe(
+      "llama-server -m /models/qwen3-30b.gguf --host 127.0.0.1 --port 9090 -c 32768 --cache-reuse 256",
+    );
+
+    const openaiConfig = {
+      ...createRuntimeConfigFromProfile("m1-16gb"),
+      backend: "openai_compatible" as const,
+      baseUrl: "http://127.0.0.1:1234/v1",
+    };
+    expect(buildRuntimeLaunchCommand(openaiConfig)).toBe(
+      "# Start your local OpenAI-compatible server on http://127.0.0.1:1234/v1",
+    );
   });
 });
