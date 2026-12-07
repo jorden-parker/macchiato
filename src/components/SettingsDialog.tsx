@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
@@ -20,6 +21,7 @@ import {
   buildRuntimeLaunchCommand,
   createRuntimeConfigFromProfile,
 } from "../lib/profiles";
+import type { RuntimeDisplayState } from "../lib/runtimeStatus";
 import type {
   InstalledRuntimesReport,
   ManagedRuntimeStatus,
@@ -36,6 +38,7 @@ interface SettingsDialogProps {
   isOpen: boolean;
   runtimeConfig: RuntimeConfig;
   runtimeHealth: RuntimeHealthReport | null;
+  runtimeDisplayState?: RuntimeDisplayState;
   isCheckingHealth: boolean;
   installedRuntimes?: InstalledRuntimesReport | null;
   managedRuntime?: ManagedRuntimeStatus | null;
@@ -80,6 +83,7 @@ export function SettingsDialog({
   isOpen,
   runtimeConfig,
   runtimeHealth,
+  runtimeDisplayState,
   isCheckingHealth,
   installedRuntimes = null,
   managedRuntime = null,
@@ -644,6 +648,42 @@ export function SettingsDialog({
                 {displayRuntimeError}
               </div>
             )}
+
+            {runtimeDisplayState &&
+              (runtimeDisplayState.phase === "downloading" ||
+                runtimeDisplayState.phase === "starting" ||
+                runtimeDisplayState.phase === "model_missing") && (
+                <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    {runtimeDisplayState.phase === "model_missing" ? (
+                      <Download className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                    ) : (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-amber-100">
+                        <span className="truncate">{runtimeDisplayState.headline}</span>
+                        {runtimeDisplayState.progressPercent !== null && (
+                          <span className="shrink-0 font-mono text-[10px] text-amber-300">
+                            {runtimeDisplayState.progressPercent}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[10px] text-amber-200/75">
+                        {runtimeDisplayState.detail}
+                      </div>
+                    </div>
+                  </div>
+                  {runtimeDisplayState.progressPercent !== null && (
+                    <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-amber-950/80">
+                      <div
+                        className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                        style={{ width: `${runtimeDisplayState.progressPercent}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
             {showRuntimeLogs && (
               <pre

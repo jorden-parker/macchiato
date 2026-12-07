@@ -5,6 +5,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Download,
+  Loader2,
   Minimize2,
   Plus,
   RotateCcw,
@@ -18,6 +20,7 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { ENGINEERING_PLAYBOOKS } from "../lib/playbooks";
+import type { RuntimeDisplayPhase, RuntimeDisplayState } from "../lib/runtimeStatus";
 import type {
   ApprovalMode,
   ChatTurn,
@@ -38,7 +41,11 @@ import { UnifiedDiffView } from "./UnifiedDiffView";
 interface ChatWorkspacePaneProps {
   mood: MascotMood;
   runtimeConfig: RuntimeConfig;
-  runtimeHealth: RuntimeHealthReport | null;
+  runtimeHealth?: RuntimeHealthReport | null;
+  runtimeDisplayState: RuntimeDisplayState;
+  runtimeLogs: string[];
+  isStartingRuntime: boolean;
+  isPullingModel: boolean;
   activePlaybooks: PlaybookId[];
   approvalMode: ApprovalMode;
   turns: ChatTurn[];
@@ -54,6 +61,8 @@ interface ChatWorkspacePaneProps {
   onTogglePlaybook: (id: PlaybookId) => void;
   onToggleApprovalMode: () => void;
   onOpenSettings: () => void;
+  onStartLocalRuntime: () => void;
+  onPullOllamaModel: () => void;
   onSendMessage: (text: string) => void;
   onStopStreaming: () => void;
   onRestoreSnapshot: (snapshotId: string) => void;
@@ -62,6 +71,37 @@ interface ChatWorkspacePaneProps {
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
+}
+
+const PHASE_DOT_STYLES: Record<RuntimeDisplayPhase, string> = {
+  ready: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]",
+  downloading: "bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.7)]",
+  starting: "bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.7)]",
+  model_missing: "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.7)]",
+  error: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.6)]",
+  disconnected: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.6)]",
+};
+
+const BANNER_TONE_STYLES: Record<RuntimeDisplayPhase, string> = {
+  ready: "border-emerald-400/25 bg-emerald-500/10",
+  downloading: "border-amber-400/25 bg-amber-500/10",
+  starting: "border-amber-400/25 bg-amber-500/10",
+  model_missing: "border-amber-400/25 bg-amber-500/10",
+  error: "border-rose-400/30 bg-rose-500/10",
+  disconnected: "border-amber-100/10 bg-[#161311]",
+};
+
+function RuntimePhaseIcon({ phase }: { phase: RuntimeDisplayPhase }) {
+  if (phase === "downloading" || phase === "starting") {
+    return <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />;
+  }
+  if (phase === "model_missing") {
+    return <Download className="h-4 w-4 shrink-0 text-amber-300" />;
+  }
+  if (phase === "error") {
+    return <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />;
+  }
+  return <Terminal className="h-4 w-4 shrink-0 text-stone-400" />;
 }
 
 const TOOL_STATUS_STYLES: Record<ToolCallRecord["status"], string> = {
@@ -246,7 +286,10 @@ function ToolCallCard({
 export function ChatWorkspacePane({
   mood,
   runtimeConfig,
-  runtimeHealth,
+  runtimeDisplayState,
+  runtimeLogs,
+  isStartingRuntime,
+  isPullingModel,
   activePlaybooks,
   approvalMode,
   turns,
@@ -262,6 +305,8 @@ export function ChatWorkspacePane({
   onTogglePlaybook,
   onToggleApprovalMode,
   onOpenSettings,
+  onStartLocalRuntime,
+  onPullOllamaModel,
   onSendMessage,
   onStopStreaming,
   onRestoreSnapshot,
@@ -274,13 +319,21 @@ export function ChatWorkspacePane({
   const [draft, setDraft] = useState("");
   const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
   const [isCheckpointExpanded, setIsCheckpointExpanded] = useState(false);
+  const [showBannerLogs, setShowBannerLogs] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const bannerLogRef = useRef<HTMLPreElement | null>(null);
 
   useEffect(() => {
     if (turns.length > 0 || pendingApproval !== null || isStreaming) {
       scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [turns.length, pendingApproval, isStreaming]);
+
+  useEffect(() => {
+    if (showBannerLogs && runtimeLogs.length > 0 && bannerLogRef.current) {
+      bannerLogRef.current.scrollTop = bannerLogRef.current.scrollHeight;
+    }
+  }, [showBannerLogs, runtimeLogs]);
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
@@ -307,7 +360,6 @@ export function ChatWorkspacePane({
   };
 
   const latestSnapshot = snapshots.length > 0 ? snapshots[0] : null;
-  const isConnected = Boolean(runtimeHealth?.connected);
   const isSavedActiveSession = sessions.some((session) => session.id === activeSessionId);
   const usageToneClass =
     contextUsage.percentUsed >= 80
@@ -331,18 +383,27 @@ export function ChatWorkspacePane({
           <button
             type="button"
             onClick={onOpenSettings}
+            title={`${runtimeDisplayState.headline} — ${runtimeDisplayState.detail}`}
             className="flex items-center gap-2 rounded-full border border-amber-100/15 bg-[#191512] px-3 py-1 text-xs text-amber-100 transition hover:border-amber-300/35 hover:bg-[#211b17]"
           >
             <span
-              className={`h-2 w-2 rounded-full ${
-                isConnected
-                  ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
-                  : "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.6)]"
-              }`}
+              className={`h-2 w-2 shrink-0 rounded-full ${PHASE_DOT_STYLES[runtimeDisplayState.phase]}`}
             />
             <span className="max-w-44 truncate font-mono text-[11px]">
               {runtimeConfig.model || "Select model"}
             </span>
+            {runtimeDisplayState.phase !== "ready" && (
+              <span
+                className={`shrink-0 text-[10px] font-medium ${
+                  runtimeDisplayState.phase === "error" ||
+                  runtimeDisplayState.phase === "disconnected"
+                    ? "text-rose-300/90"
+                    : "text-amber-200/85"
+                }`}
+              >
+                · {runtimeDisplayState.shortLabel}
+              </span>
+            )}
           </button>
 
           <button
@@ -471,6 +532,94 @@ export function ChatWorkspacePane({
           </button>
         </div>
       </div>
+
+      {runtimeDisplayState.showBanner && (
+        <div className="border-b border-amber-100/10 bg-[#14110f]/80 px-4 py-2">
+          <div
+            className={`rounded-xl border px-3 py-2 ${BANNER_TONE_STYLES[runtimeDisplayState.phase]}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <RuntimePhaseIcon phase={runtimeDisplayState.phase} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-medium text-amber-50">
+                    {runtimeDisplayState.headline}
+                  </div>
+                  <div className="truncate text-[11px] text-stone-300/85">
+                    {runtimeDisplayState.detail}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {runtimeDisplayState.canQuickPull && (
+                  <button
+                    type="button"
+                    disabled={isPullingModel}
+                    onClick={onPullOllamaModel}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-[#16110d] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    {isPullingModel ? "Pulling..." : "Pull Model"}
+                  </button>
+                )}
+
+                {runtimeDisplayState.canQuickStart && (
+                  <button
+                    type="button"
+                    disabled={isStartingRuntime}
+                    onClick={onStartLocalRuntime}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-[#16110d] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isStartingRuntime ? "Starting..." : "Start Server"}
+                  </button>
+                )}
+
+                {runtimeLogs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowBannerLogs((previous) => !previous)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-100/15 bg-[#191512] px-2 py-1 text-[11px] font-medium text-stone-300 transition hover:border-amber-200/30 hover:text-amber-100"
+                  >
+                    {showBannerLogs ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                    Logs
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="rounded-lg border border-amber-100/15 bg-[#191512] px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:border-amber-300/30 hover:bg-[#211b17]"
+                >
+                  Settings
+                </button>
+              </div>
+            </div>
+
+            {runtimeDisplayState.progressPercent !== null && (
+              <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-amber-950/80">
+                <div
+                  className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                  style={{ width: `${runtimeDisplayState.progressPercent}%` }}
+                />
+              </div>
+            )}
+
+            {showBannerLogs && runtimeLogs.length > 0 && (
+              <pre
+                ref={bannerLogRef}
+                className="mt-2 max-h-32 overflow-y-auto rounded-lg border border-amber-100/10 bg-[#0d0a08] p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-stone-300"
+              >
+                {runtimeLogs.join("\n")}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
         {checkpoint && (

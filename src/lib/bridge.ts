@@ -63,6 +63,7 @@ export interface DevServerExitedEvent {
 export interface RuntimeLogEvent {
   stream: string;
   line: string;
+  replaceLast?: boolean;
 }
 
 export function isTauriEnvironment(): boolean {

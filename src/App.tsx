@@ -48,6 +48,7 @@ import {
   extractPortFromBaseUrl,
   normalizeRuntimeConfig,
 } from "./lib/profiles";
+import { deriveRuntimeDisplayState } from "./lib/runtimeStatus";
 import type {
   ApprovalMode,
   ChatTurn,
@@ -130,7 +131,7 @@ export function App() {
   const [runtimeActionError, setRuntimeActionError] = useState<string | null>(null);
   const runtimeTimersRef = useRef<number[]>([]);
 
-  const refreshRuntimeHealth = useCallback(async (targetUrl: string) => {
+  const refreshRuntimeHealth = useCallback(async (targetUrl: string, silent = false) => {
     if (!isTauriEnvironment()) {
       setRuntimeHealth({
         connected: false,
@@ -140,12 +141,16 @@ export function App() {
       });
       return;
     }
-    setIsCheckingHealth(true);
+    if (!silent) {
+      setIsCheckingHealth(true);
+    }
     try {
       const report = await checkLocalRuntime(targetUrl);
       setRuntimeHealth(report);
     } finally {
-      setIsCheckingHealth(false);
+      if (!silent) {
+        setIsCheckingHealth(false);
+      }
     }
   }, []);
 
@@ -308,9 +313,18 @@ export function App() {
 
     Promise.all([
       listenToRuntimeLogs((payload) => {
-        setRuntimeLogs((previous) =>
-          [...previous, `[${payload.stream}] ${payload.line}`].slice(-160),
-        );
+        const entry = `[${payload.stream}] ${payload.line}`;
+        const prefix = `[${payload.stream}] `;
+        setRuntimeLogs((previous) => {
+          if (
+            payload.replaceLast &&
+            previous.length > 0 &&
+            previous[previous.length - 1].startsWith(prefix)
+          ) {
+            return [...previous.slice(0, -1), entry];
+          }
+          return [...previous.slice(-159), entry];
+        });
       }),
       listenToRuntimeStatus((payload) => {
         setManagedRuntime(payload);
@@ -797,6 +811,50 @@ export function App() {
     };
   }, []);
 
+  const shouldPollRuntimeHealth =
+    isTauriEnvironment() &&
+    ((Boolean(managedRuntime?.running) && !runtimeHealth?.connected) ||
+      isPullingModel ||
+      isStartingRuntime);
+
+  useEffect(() => {
+    if (!shouldPollRuntimeHealth) {
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshRuntimeHealth(runtimeConfig.baseUrl, true);
+    }, 2500);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [shouldPollRuntimeHealth, refreshRuntimeHealth, runtimeConfig.baseUrl]);
+
+  const runtimeDisplayState = useMemo(
+    () =>
+      deriveRuntimeDisplayState({
+        runtimeConfig,
+        runtimeHealth,
+        managedRuntime,
+        runtimeLogs,
+        isCheckingHealth,
+        isStartingRuntime,
+        isPullingModel,
+        runtimeActionError,
+      }),
+    [
+      runtimeConfig,
+      runtimeHealth,
+      managedRuntime,
+      runtimeLogs,
+      isCheckingHealth,
+      isStartingRuntime,
+      isPullingModel,
+      runtimeActionError,
+    ],
+  );
+
   const reserveTrafficLightSpace = isTauriEnvironment() && !isFullscreen;
 
   return (
@@ -862,6 +920,10 @@ export function App() {
           mood={mood}
           runtimeConfig={runtimeConfig}
           runtimeHealth={runtimeHealth}
+          runtimeDisplayState={runtimeDisplayState}
+          runtimeLogs={runtimeLogs}
+          isStartingRuntime={isStartingRuntime}
+          isPullingModel={isPullingModel}
           activePlaybooks={activePlaybooks}
           approvalMode={approvalMode}
           turns={turns}
@@ -879,6 +941,8 @@ export function App() {
             setApprovalMode((previous) => (previous === "ask" ? "auto" : "ask"))
           }
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onStartLocalRuntime={handleStartLocalRuntime}
+          onPullOllamaModel={handlePullOllamaModel}
           onSendMessage={(text) => void handleSendMessage(text)}
           onStopStreaming={handleStopStreaming}
           onRestoreSnapshot={(id) => void handleRestoreSnapshot(id)}
@@ -907,6 +971,7 @@ export function App() {
         isOpen={isSettingsOpen}
         runtimeConfig={runtimeConfig}
         runtimeHealth={runtimeHealth}
+        runtimeDisplayState={runtimeDisplayState}
         isCheckingHealth={isCheckingHealth}
         installedRuntimes={installedRuntimes}
         managedRuntime={managedRuntime}

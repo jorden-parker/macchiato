@@ -1,3 +1,4 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -6,7 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -57,6 +58,64 @@ pub struct RuntimeStatusSnapshot {
 struct RuntimeLogEventPayload {
     pub stream: String,
     pub line: String,
+    pub replace_last: bool,
+}
+
+static ANSI_ESCAPE_REGEX: OnceLock<Regex> = OnceLock::new();
+
+fn ansi_escape_regex() -> &'static Regex {
+    ANSI_ESCAPE_REGEX.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+            .expect("valid ANSI escape regex")
+    })
+}
+
+/// Strips ANSI CSI and OSC escape sequences from runtime log output.
+pub fn strip_ansi_codes(input: &str) -> String {
+    ansi_escape_regex().replace_all(input, "").into_owned()
+}
+
+fn clean_log_segment(bytes: &[u8]) -> Option<String> {
+    let raw = String::from_utf8_lossy(bytes);
+    let stripped = strip_ansi_codes(&raw);
+    let trimmed_end = stripped.trim_end_matches(|c: char| c.is_control());
+    let cleaned = trimmed_end.trim_start_matches(|c: char| c.is_control() && c != '\t');
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Splits raw process output into cleaned lines and carriage-return progress updates.
+///
+/// Segments ending in `\r` (not `\r\n`) emit `(line, true)` so progress bars
+/// update in place; segments ending in `\n` or `\r\n` emit `(line, false)`.
+pub fn split_progress_chunks(buffer: &mut Vec<u8>) -> Vec<(String, bool)> {
+    let mut results = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < buffer.len() {
+        let byte = buffer[i];
+        if byte == b'\n' || byte == b'\r' {
+            let is_crlf = byte == b'\r' && buffer.get(i + 1).copied() == Some(b'\n');
+            let is_cr = byte == b'\r' && !is_crlf;
+            if let Some(cleaned) = clean_log_segment(&buffer[start..i]) {
+                results.push((cleaned, is_cr));
+            }
+            i += if is_crlf { 2 } else { 1 };
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    if start > 0 {
+        buffer.drain(..start);
+    }
+
+    results
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,14 +441,33 @@ pub async fn start_local_runtime(
             .and_then(|proc| proc.status.pulling_model.clone())
     };
 
+    let display_model = resolve_display_model(&request);
     if let Ok(mut logs) = state.runtime_logs.lock() {
         logs.clear();
     }
+
+    let startup_message = match request.backend.trim() {
+        "mlx" => format!(
+            "Starting mlx_lm.server for {} on 127.0.0.1:{} (first launch downloads weights from Hugging Face)...",
+            display_model, request.port
+        ),
+        "ollama" => format!(
+            "Starting Ollama server on 127.0.0.1:{} with Flash Attention & q8_0 KV cache...",
+            request.port
+        ),
+        "llama_cpp" => format!(
+            "Starting llama-server on 127.0.0.1:{}...",
+            request.port
+        ),
+        other => format!("Starting {} on 127.0.0.1:{}...", other, request.port),
+    };
+    emit_runtime_log(&app, "system", &startup_message, false);
 
     let mut command = Command::new(&binary_path);
     command
         .args(&spec.args)
         .env("PATH", augmented_path_for_binary(&binary_path))
+        .env("PYTHONUNBUFFERED", "1")
         .envs(spec.env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -410,7 +488,6 @@ pub async fn start_local_runtime(
         *waiter = Some((run_gen, done_rx));
     }
 
-    let display_model = resolve_display_model(&request);
     let status = ManagedRuntimeStatus {
         running: true,
         backend: Some(request.backend.trim().to_string()),
@@ -539,6 +616,12 @@ pub async fn pull_ollama_model(
         }
     };
     let _ = app.emit("runtime-process-status", status_while_pulling);
+    emit_runtime_log(
+        &app,
+        "system",
+        &format!("Pulling Ollama model '{}'...", validated_model),
+        false,
+    );
 
     let spawn_result = Command::new(&ollama_path)
         .arg("pull")
@@ -615,6 +698,15 @@ pub async fn pull_ollama_model(
         }
     };
     let _ = app.emit("runtime-process-status", final_status);
+    match &result {
+        Ok(msg) => emit_runtime_log(&app, "system", msg, false),
+        Err(_) => emit_runtime_log(
+            &app,
+            "system",
+            &format!("Failed to pull Ollama model '{}'.", validated_model),
+            false,
+        ),
+    }
 
     result
 }
@@ -674,14 +766,66 @@ fn resolve_display_model(request: &RuntimeLaunchRequest) -> String {
         .unwrap_or_else(|| "local-model".to_string())
 }
 
-fn append_runtime_log(app: &AppHandle, stream: &str, line: &str) {
+fn append_runtime_log(app: &AppHandle, stream: &str, line: &str, replace_last: bool) {
+    let prefix = format!("[{}] ", stream);
+    let formatted = format!("{}{}", prefix, line);
     let state = app.state::<AppState>();
     if let Ok(mut logs) = state.runtime_logs.lock() {
+        if replace_last {
+            if let Some(last) = logs.back_mut() {
+                if last.starts_with(&prefix) && !last.starts_with("[macchiato]") {
+                    *last = formatted;
+                    return;
+                }
+            }
+        }
         if logs.len() >= MAX_RUNTIME_LOG_LINES {
             logs.pop_front();
         }
-        logs.push_back(format!("[{}] {}", stream, line));
+        logs.push_back(formatted);
     };
+}
+
+fn emit_runtime_log(app: &AppHandle, stream: &str, line: &str, replace_last: bool) {
+    append_runtime_log(app, stream, line, replace_last);
+    let _ = app.emit(
+        "runtime-process-log",
+        RuntimeLogEventPayload {
+            stream: stream.to_string(),
+            line: line.to_string(),
+            replace_last,
+        },
+    );
+}
+
+fn push_tail_line(
+    tail_capture: &Option<Arc<Mutex<VecDeque<String>>>>,
+    stream_name: &str,
+    line: &str,
+    replace_last: bool,
+) {
+    let Some(ref tail) = tail_capture else {
+        return;
+    };
+    if line.trim().is_empty() {
+        return;
+    }
+    let prefix = format!("[{}] ", stream_name);
+    let formatted = format!("{}{}", prefix, line);
+    if let Ok(mut buf) = tail.lock() {
+        if replace_last {
+            if let Some(last) = buf.back_mut() {
+                if last.starts_with(&prefix) {
+                    *last = formatted;
+                    return;
+                }
+            }
+        }
+        if buf.len() >= 8 {
+            buf.pop_front();
+        }
+        buf.push_back(formatted);
+    }
 }
 
 fn spawn_log_reader<R>(
@@ -694,29 +838,35 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let Some(reader_stream) = stream else {
+        let Some(mut reader_stream) = stream else {
             return;
         };
-        let mut reader = BufReader::new(reader_stream).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            append_runtime_log(&app, stream_name, &line);
-            if let Some(ref tail) = tail_capture {
-                if !line.trim().is_empty() {
-                    if let Ok(mut buf) = tail.lock() {
-                        if buf.len() >= 8 {
-                            buf.pop_front();
-                        }
-                        buf.push_back(format!("[{}] {}", stream_name, line));
+        let mut buffer = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        let mut in_progress_cr = false;
+
+        loop {
+            match reader_stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    for (line, is_cr) in split_progress_chunks(&mut buffer) {
+                        let effective_replace_last = in_progress_cr;
+                        in_progress_cr = is_cr;
+                        push_tail_line(&tail_capture, stream_name, &line, effective_replace_last);
+                        emit_runtime_log(&app, stream_name, &line, effective_replace_last);
                     }
                 }
+                Err(_) => break,
             }
-            let _ = app.emit(
-                "runtime-process-log",
-                RuntimeLogEventPayload {
-                    stream: stream_name.to_string(),
-                    line,
-                },
-            );
+        }
+
+        if !buffer.is_empty() {
+            if let Some(line) = clean_log_segment(&buffer) {
+                let effective_replace_last = in_progress_cr;
+                push_tail_line(&tail_capture, stream_name, &line, effective_replace_last);
+                emit_runtime_log(&app, stream_name, &line, effective_replace_last);
+            }
         }
     })
 }
@@ -899,5 +1049,59 @@ mod tests {
             model_path: Some("/nonexistent/path/to/model.gguf".to_string()),
         };
         assert!(build_runtime_command_spec(&missing_gguf).is_err());
+    }
+
+    #[test]
+    fn strips_ansi_csi_and_osc_sequences() {
+        let colored = "\x1b[32mINFO\x1b[0m: Server listening on \x1b[1;4m127.0.0.1:8080\x1b[0m";
+        assert_eq!(
+            strip_ansi_codes(colored),
+            "INFO: Server listening on 127.0.0.1:8080"
+        );
+
+        let cursor_and_osc =
+            "\x1b[?25l\x1b[2K\x1b[1G\x1b]0;ollama pull\x07pulling manifest\x1b]8;;https://ollama.com\x1b\\ link\x1b]8;;\x1b\\\x1b[?25h";
+        assert_eq!(strip_ansi_codes(cursor_and_osc), "pulling manifest link");
+    }
+
+    #[test]
+    fn splits_newlines_crlf_and_carriage_return_progress_updates() {
+        let mut buf = b"line one\nline two\r\n\x1b[2K   \r\npulling manifest\rpulling 8704... 42%\rpulling 8704... 100%\n".to_vec();
+        let chunks = split_progress_chunks(&mut buf);
+        assert_eq!(
+            chunks,
+            vec![
+                ("line one".to_string(), false),
+                ("line two".to_string(), false),
+                ("pulling manifest".to_string(), true),
+                ("pulling 8704... 42%".to_string(), true),
+                ("pulling 8704... 100%".to_string(), false),
+            ]
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn handles_partial_multi_chunk_lines_and_split_utf8() {
+        // "Fetching ⏳\n" where "⏳" (0xE2 0x8F 0xB3) is split across two chunks.
+        let full = "Fetching ⏳\nDone\x00\n".as_bytes();
+        let split_at = "Fetching ".len() + 2; // cuts inside 3-byte UTF-8 char
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&full[..split_at]);
+        let first = split_progress_chunks(&mut buf);
+        assert!(first.is_empty());
+        assert_eq!(buf.len(), split_at);
+
+        buf.extend_from_slice(&full[split_at..]);
+        let second = split_progress_chunks(&mut buf);
+        assert_eq!(
+            second,
+            vec![
+                ("Fetching ⏳".to_string(), false),
+                ("Done".to_string(), false),
+            ]
+        );
+        assert!(buf.is_empty());
     }
 }
