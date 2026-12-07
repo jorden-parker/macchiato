@@ -64,6 +64,14 @@ struct StreamFinishedPayload {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OllamaTimingStats {
+    prompt_eval_count: u64,
+    prompt_eval_duration_ns: u64,
+    eval_count: u64,
+    eval_duration_ns: u64,
+}
+
 fn resolve_backend(backend: Option<&str>, base_url: &str) -> &'static str {
     let normalized = backend.map(|value| value.trim().to_lowercase());
     match normalized.as_deref() {
@@ -163,6 +171,88 @@ pub fn build_chat_once_payload(request: &ChatOnceRequest) -> Value {
     payload
 }
 
+/// Converts a validated runtime base URL (e.g. `http://localhost:11434/v1`) into an Ollama native `/api/<path>` URL.
+pub fn ollama_native_api_url(validated_base_url: &str, path: &str) -> String {
+    let trimmed = validated_base_url.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let clean_path = path.trim_start_matches('/');
+    format!("{}/api/{}", root, clean_path)
+}
+
+/// Normalizes OpenAI-style messages for Ollama's native `/api/chat` schema:
+/// - Ensures `content` is a string (`""` if missing or `null`).
+/// - Parses stringified `tool_calls[].function.arguments` into JSON objects.
+fn normalize_messages_for_ollama_native(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut cloned = msg.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                if obj.get("content").is_none_or(Value::is_null) {
+                    obj.insert("content".to_string(), Value::String(String::new()));
+                }
+                if let Some(tool_calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for tc in tool_calls {
+                        if let Some(func) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                            if let Some(args) = func.get_mut("arguments") {
+                                if let Some(args_str) = args.as_str() {
+                                    let parsed_obj = serde_json::from_str::<Value>(args_str)
+                                        .ok()
+                                        .filter(Value::is_object)
+                                        .unwrap_or_else(|| json!({}));
+                                    *args = parsed_obj;
+                                } else if !args.is_object() {
+                                    *args = json!({});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cloned
+        })
+        .collect()
+}
+
+pub fn build_ollama_native_chat_payload(request: &ChatStreamRequest) -> Value {
+    let mut payload = json!({
+        "model": request.model,
+        "messages": normalize_messages_for_ollama_native(&request.messages),
+        "stream": true,
+        "think": !request.disable_thinking,
+        "keep_alive": "30m",
+        "options": {
+            "num_ctx": request.context_window,
+            "temperature": request.temperature,
+            "num_predict": request.max_tokens,
+        }
+    });
+
+    if !request.tools.is_empty() {
+        payload["tools"] = Value::Array(request.tools.clone());
+    }
+
+    payload
+}
+
+pub fn build_ollama_native_once_payload(request: &ChatOnceRequest) -> Value {
+    json!({
+        "model": request.model,
+        "messages": normalize_messages_for_ollama_native(&request.messages),
+        "stream": false,
+        "think": !request.disable_thinking,
+        "keep_alive": "30m",
+        "options": {
+            "num_ctx": request.context_window,
+            "temperature": request.temperature,
+            "num_predict": request.max_tokens,
+        }
+    })
+}
+
 fn localhost_ipv4_fallback(url: &str) -> Option<String> {
     let mut parsed = url::Url::parse(url).ok()?;
     if parsed
@@ -173,6 +263,34 @@ fn localhost_ipv4_fallback(url: &str) -> Option<String> {
         Some(parsed.to_string().trim_end_matches('/').to_string())
     } else {
         None
+    }
+}
+
+async fn post_json_with_localhost_fallback(
+    client: &reqwest::Client,
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    payload: &Value,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let build_req = |url: &str| {
+        let req = client.post(url).json(payload);
+        if let Some(dur) = timeout {
+            req.timeout(dur)
+        } else {
+            req
+        }
+    };
+
+    match build_req(primary_url).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            if let Some(fb_url) = fallback_url {
+                build_req(fb_url).send().await.or(Err(first_err))
+            } else {
+                Err(first_err)
+            }
+        }
     }
 }
 
@@ -265,6 +383,72 @@ pub async fn check_local_runtime(
     Ok(report)
 }
 
+#[derive(Default)]
+struct StreamProgress {
+    first_token_seen: bool,
+    chunk_count: usize,
+    content_chunks: usize,
+    reasoning_chunks: usize,
+    tool_chunks: usize,
+    last_finish_reason: Option<String>,
+}
+
+impl StreamProgress {
+    fn record_and_emit(
+        &mut self,
+        app: &AppHandle,
+        chunk: StreamChunkPayload,
+        started_at: &std::time::Instant,
+    ) {
+        let _ = app.emit("llm-stream-chunk", chunk.clone());
+        self.chunk_count += 1;
+        let has_content = chunk
+            .content_delta
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_reasoning = chunk
+            .reasoning_delta
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_tool = chunk
+            .tool_call_deltas
+            .as_ref()
+            .is_some_and(|t| !t.is_empty());
+        if has_content {
+            self.content_chunks += 1;
+        }
+        if has_reasoning {
+            self.reasoning_chunks += 1;
+        }
+        if has_tool {
+            self.tool_chunks += 1;
+        }
+        if let Some(reason) = chunk.finish_reason.as_ref() {
+            self.last_finish_reason = Some(reason.clone());
+        }
+        if !self.first_token_seen && (has_content || has_reasoning || has_tool) {
+            self.first_token_seen = true;
+            let kind = if has_tool {
+                "tool call"
+            } else if has_reasoning {
+                "reasoning"
+            } else {
+                "response"
+            };
+            crate::runtime::emit_runtime_log(
+                app,
+                "llm",
+                &format!(
+                    "First {} chunk in {:.2}s — streaming...",
+                    kind,
+                    started_at.elapsed().as_secs_f64()
+                ),
+                false,
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn stream_chat_completion(
     request: ChatStreamRequest,
@@ -281,9 +465,24 @@ pub async fn stream_chat_completion(
         streams.insert(request.request_id.clone(), cancel_tx);
     }
 
-    let endpoint = format!("{}/chat/completions", validated_base_url);
-    let payload = build_chat_completion_payload(&request);
-    let backend = resolve_backend(request.backend.as_deref(), &request.base_url);
+    let backend = resolve_backend(request.backend.as_deref(), &validated_base_url);
+    let is_ollama_native = backend == "ollama";
+    let (endpoint, fallback_endpoint, payload) = if is_ollama_native {
+        let primary = ollama_native_api_url(&validated_base_url, "chat");
+        let fallback = localhost_ipv4_fallback(&validated_base_url)
+            .map(|ipv4_base| ollama_native_api_url(&ipv4_base, "chat"));
+        (
+            primary,
+            fallback,
+            build_ollama_native_chat_payload(&request),
+        )
+    } else {
+        let primary = format!("{}/chat/completions", validated_base_url);
+        let fallback = localhost_ipv4_fallback(&validated_base_url)
+            .map(|ipv4_base| format!("{}/chat/completions", ipv4_base));
+        (primary, fallback, build_chat_completion_payload(&request))
+    };
+
     let started_at = std::time::Instant::now();
     let prompt_chars: usize = request.messages.iter().map(|m| m.to_string().len()).sum();
     let est_tokens = (prompt_chars as f64 / 3.8).ceil() as usize;
@@ -307,30 +506,14 @@ pub async fn stream_chat_completion(
         false,
     );
 
-    let first_attempt = state
-        .http_client
-        .post(&endpoint)
-        .json(&payload)
-        .send()
-        .await;
-
-    let response_result = match first_attempt {
-        Ok(resp) => Ok(resp),
-        Err(first_err) => {
-            if let Some(ipv4_base) = localhost_ipv4_fallback(&validated_base_url) {
-                let fallback_endpoint = format!("{}/chat/completions", ipv4_base);
-                state
-                    .http_client
-                    .post(&fallback_endpoint)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .or(Err(first_err))
-            } else {
-                Err(first_err)
-            }
-        }
-    };
+    let response_result = post_json_with_localhost_fallback(
+        &state.http_client,
+        &endpoint,
+        fallback_endpoint.as_deref(),
+        &payload,
+        None,
+    )
+    .await;
 
     let response = match response_result {
         Ok(resp) if resp.status().is_success() => {
@@ -382,12 +565,8 @@ pub async fn stream_chat_completion(
     let mut line_buffer = String::new();
     let mut was_cancelled = false;
     let mut stream_error: Option<String> = None;
-    let mut first_token_seen = false;
-    let mut chunk_count: usize = 0;
-    let mut content_chunks: usize = 0;
-    let mut reasoning_chunks: usize = 0;
-    let mut tool_chunks: usize = 0;
-    let mut last_finish_reason: Option<String> = None;
+    let mut progress = StreamProgress::default();
+    let mut ollama_timing: Option<OllamaTimingStats> = None;
 
     loop {
         tokio::select! {
@@ -400,63 +579,77 @@ pub async fn stream_chat_completion(
                     Some(Ok(bytes)) => {
                         let text = String::from_utf8_lossy(&bytes);
                         line_buffer.push_str(&text);
+                        let mut stream_done = false;
                         while let Some(newline_pos) = line_buffer.find('\n') {
                             let line = line_buffer[..newline_pos].trim().to_string();
                             line_buffer.drain(..=newline_pos);
-                            if line.is_empty() || !line.starts_with("data:") {
+                            if line.is_empty() {
                                 continue;
                             }
-                            let data_str = line.trim_start_matches("data:").trim();
-                            if data_str == "[DONE]" {
-                                break;
-                            }
-                            if let Ok(parsed) = serde_json::from_str::<Value>(data_str) {
-                                if let Some(chunk) = emit_parsed_sse_chunk(&app, &request.request_id, &parsed) {
-                                    chunk_count += 1;
-                                    let has_content = chunk.content_delta.as_deref().is_some_and(|s| !s.is_empty());
-                                    let has_reasoning = chunk.reasoning_delta.as_deref().is_some_and(|s| !s.is_empty());
-                                    let has_tool = chunk.tool_call_deltas.as_ref().is_some_and(|t| !t.is_empty());
-                                    if has_content {
-                                        content_chunks += 1;
+                            if is_ollama_native {
+                                if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
+                                    if let Some(err_msg) = parsed.get("error").and_then(Value::as_str) {
+                                        stream_error = Some(format!("Local runtime error: {}", err_msg));
+                                        stream_done = true;
+                                        break;
                                     }
-                                    if has_reasoning {
-                                        reasoning_chunks += 1;
+                                    let (chunk_opt, timing_opt) =
+                                        parse_ollama_native_chunk(&request.request_id, &parsed);
+                                    if let Some(timing) = timing_opt {
+                                        ollama_timing = Some(timing);
                                     }
-                                    if has_tool {
-                                        tool_chunks += 1;
+                                    if let Some(chunk) = chunk_opt {
+                                        progress.record_and_emit(&app, chunk, &started_at);
                                     }
-                                    if let Some(reason) = chunk.finish_reason.as_ref() {
-                                        last_finish_reason = Some(reason.clone());
+                                    if parsed.get("done").and_then(Value::as_bool).unwrap_or(false) {
+                                        stream_done = true;
+                                        break;
                                     }
-                                    if !first_token_seen && (has_content || has_reasoning || has_tool) {
-                                        first_token_seen = true;
-                                        let kind = if has_tool {
-                                            "tool call"
-                                        } else if has_reasoning {
-                                            "reasoning"
-                                        } else {
-                                            "response"
-                                        };
-                                        crate::runtime::emit_runtime_log(
-                                            &app,
-                                            "llm",
-                                            &format!(
-                                                "First {} chunk in {:.2}s — streaming...",
-                                                kind,
-                                                started_at.elapsed().as_secs_f64()
-                                            ),
-                                            false,
-                                        );
+                                }
+                            } else {
+                                if !line.starts_with("data:") {
+                                    continue;
+                                }
+                                let data_str = line.trim_start_matches("data:").trim();
+                                if data_str == "[DONE]" {
+                                    stream_done = true;
+                                    break;
+                                }
+                                if let Ok(parsed) = serde_json::from_str::<Value>(data_str) {
+                                    if let Some(chunk) = parse_sse_chunk(&request.request_id, &parsed) {
+                                        progress.record_and_emit(&app, chunk, &started_at);
                                     }
                                 }
                             }
+                        }
+                        if stream_done {
+                            break;
                         }
                     }
                     Some(Err(err)) => {
                         stream_error = Some(format!("Stream interrupted: {}", err));
                         break;
                     }
-                    None => break,
+                    None => {
+                        let trailing = line_buffer.trim();
+                        if is_ollama_native && !trailing.is_empty() {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(trailing) {
+                                if let Some(err_msg) = parsed.get("error").and_then(Value::as_str) {
+                                    stream_error = Some(format!("Local runtime error: {}", err_msg));
+                                } else {
+                                    let (chunk_opt, timing_opt) =
+                                        parse_ollama_native_chunk(&request.request_id, &parsed);
+                                    if let Some(timing) = timing_opt {
+                                        ollama_timing = Some(timing);
+                                    }
+                                    if let Some(chunk) = chunk_opt {
+                                        progress.record_and_emit(&app, chunk, &started_at);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -466,15 +659,42 @@ pub async fn stream_chat_completion(
     let summary = if was_cancelled {
         format!(
             "Stream cancelled after {:.2}s ({} chunks).",
-            elapsed, chunk_count
+            elapsed, progress.chunk_count
         )
     } else if let Some(ref err) = stream_error {
         format!("Stream error after {:.2}s: {}", elapsed, err)
+    } else if let Some(ref timing) = ollama_timing {
+        let reason = progress.last_finish_reason.as_deref().unwrap_or("stop");
+        let prompt_tps = if timing.prompt_eval_duration_ns > 0 {
+            timing.prompt_eval_count as f64
+                / (timing.prompt_eval_duration_ns as f64 / 1_000_000_000.0)
+        } else {
+            0.0
+        };
+        let gen_tps = if timing.eval_duration_ns > 0 {
+            timing.eval_count as f64 / (timing.eval_duration_ns as f64 / 1_000_000_000.0)
+        } else {
+            0.0
+        };
+        format!(
+            "Completed in {:.2}s (prompt: {} tok @ {:.0} tok/s, gen: {} tok @ {:.1} tok/s, reason={}).",
+            elapsed,
+            timing.prompt_eval_count,
+            prompt_tps,
+            timing.eval_count,
+            gen_tps,
+            reason
+        )
     } else {
-        let reason = last_finish_reason.as_deref().unwrap_or("none");
+        let reason = progress.last_finish_reason.as_deref().unwrap_or("none");
         format!(
             "Completed in {:.2}s (reason={}, {} chunks: {} text, {} reasoning, {} tool).",
-            elapsed, reason, chunk_count, content_chunks, reasoning_chunks, tool_chunks
+            elapsed,
+            reason,
+            progress.chunk_count,
+            progress.content_chunks,
+            progress.reasoning_chunks,
+            progress.tool_chunks
         )
     };
     crate::runtime::emit_runtime_log(&app, "llm", &summary, false);
@@ -510,35 +730,33 @@ pub async fn complete_chat_once(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let validated_base_url = validate_local_runtime_url(&request.base_url)?;
-    let endpoint = format!("{}/chat/completions", validated_base_url);
-    let payload = build_chat_once_payload(&request);
-
-    let first_attempt = state
-        .http_client
-        .post(&endpoint)
-        .timeout(std::time::Duration::from_secs(30))
-        .json(&payload)
-        .send()
-        .await;
-
-    let response = match first_attempt {
-        Ok(resp) => resp,
-        Err(first_err) => {
-            if let Some(ipv4_base) = localhost_ipv4_fallback(&validated_base_url) {
-                let fallback_endpoint = format!("{}/chat/completions", ipv4_base);
-                state
-                    .http_client
-                    .post(&fallback_endpoint)
-                    .timeout(std::time::Duration::from_secs(30))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|_| format!("Failed to connect to local runtime: {}", first_err))?
-            } else {
-                return Err(format!("Failed to connect to local runtime: {}", first_err));
-            }
-        }
+    let is_ollama_native =
+        resolve_backend(request.backend.as_deref(), &validated_base_url) == "ollama";
+    let (endpoint, fallback_endpoint, payload) = if is_ollama_native {
+        let primary = ollama_native_api_url(&validated_base_url, "chat");
+        let fallback = localhost_ipv4_fallback(&validated_base_url)
+            .map(|ipv4_base| ollama_native_api_url(&ipv4_base, "chat"));
+        (
+            primary,
+            fallback,
+            build_ollama_native_once_payload(&request),
+        )
+    } else {
+        let primary = format!("{}/chat/completions", validated_base_url);
+        let fallback = localhost_ipv4_fallback(&validated_base_url)
+            .map(|ipv4_base| format!("{}/chat/completions", ipv4_base));
+        (primary, fallback, build_chat_once_payload(&request))
     };
+
+    let response = post_json_with_localhost_fallback(
+        &state.http_client,
+        &endpoint,
+        fallback_endpoint.as_deref(),
+        &payload,
+        Some(std::time::Duration::from_secs(30)),
+    )
+    .await
+    .map_err(|err| format!("Failed to connect to local runtime: {}", err))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -551,18 +769,205 @@ pub async fn complete_chat_once(
         .await
         .map_err(|err| format!("Invalid completion response from local runtime: {}", err))?;
 
-    let content = body
-        .get("choices")
-        .and_then(|value| value.as_array())
-        .and_then(|array| array.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "Local runtime returned an empty completion response.".to_string())?;
+    let content = if is_ollama_native {
+        body.get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(|value| value.as_str())
+    } else {
+        body.get("choices")
+            .and_then(|value| value.as_array())
+            .and_then(|array| array.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(|value| value.as_str())
+    }
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
+    .ok_or_else(|| "Local runtime returned an empty completion response.".to_string())?;
 
     Ok(content.to_string())
+}
+
+#[tauri::command]
+pub async fn warm_local_model(
+    base_url: String,
+    backend: Option<String>,
+    model: String,
+    context_window: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let validated_base_url = validate_local_runtime_url(&base_url)?;
+    let resolved_backend = resolve_backend(backend.as_deref(), &validated_base_url);
+    let trimmed_model = model.trim();
+    if resolved_backend != "ollama" || trimmed_model.is_empty() {
+        return Ok("skipped".to_string());
+    }
+
+    let endpoint = ollama_native_api_url(&validated_base_url, "chat");
+    let fallback_endpoint = localhost_ipv4_fallback(&validated_base_url)
+        .map(|ipv4_base| ollama_native_api_url(&ipv4_base, "chat"));
+    let payload = json!({
+        "model": trimmed_model,
+        "messages": [],
+        "stream": false,
+        "keep_alive": "30m",
+        "options": {
+            "num_ctx": context_window,
+        }
+    });
+
+    let started_at = std::time::Instant::now();
+    crate::runtime::emit_runtime_log(
+        &app,
+        "llm",
+        &format!("Preloading '{}' into memory...", trimmed_model),
+        false,
+    );
+
+    let response = post_json_with_localhost_fallback(
+        &state.http_client,
+        &endpoint,
+        fallback_endpoint.as_deref(),
+        &payload,
+        Some(std::time::Duration::from_secs(90)),
+    )
+    .await
+    .map_err(|err| {
+        let message = format!("Failed to preload local model '{}': {}", trimmed_model, err);
+        crate::runtime::emit_runtime_log(&app, "llm", &message, false);
+        message
+    })?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        let message = format!(
+            "Failed to preload local model '{}' ({}): {}",
+            trimmed_model, status, body_text
+        );
+        crate::runtime::emit_runtime_log(&app, "llm", &message, false);
+        return Err(message);
+    }
+
+    let elapsed = started_at.elapsed().as_secs_f64();
+    let message = format!(
+        "Model '{}' warm in memory ({:.1}s).",
+        trimmed_model, elapsed
+    );
+    crate::runtime::emit_runtime_log(&app, "llm", &message, false);
+    Ok(message)
+}
+
+fn parse_ollama_native_chunk(
+    request_id: &str,
+    parsed: &Value,
+) -> (Option<StreamChunkPayload>, Option<OllamaTimingStats>) {
+    let message = parsed.get("message");
+    let content_delta = message
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(String::from);
+    let reasoning_delta = message
+        .and_then(|m| m.get("thinking"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(String::from);
+    let tool_call_deltas = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, tc)| {
+                    let id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            format!("ollama_call_{}_{}", idx, uuid::Uuid::new_v4().simple())
+                        });
+                    let func = tc.get("function");
+                    let name = func
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let arguments = match func.and_then(|f| f.get("arguments")) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => {
+                            serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string())
+                        }
+                        None => "{}".to_string(),
+                    };
+                    json!({
+                        "index": idx,
+                        "id": id,
+                        "function": {
+                            "name": name,
+                            "arguments": arguments,
+                        }
+                    })
+                })
+                .collect::<Vec<Value>>()
+        });
+
+    let done = parsed.get("done").and_then(Value::as_bool).unwrap_or(false);
+    let finish_reason = if done {
+        Some(
+            parsed
+                .get("done_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stop")
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let timing = if done {
+        Some(OllamaTimingStats {
+            prompt_eval_count: parsed
+                .get("prompt_eval_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            prompt_eval_duration_ns: parsed
+                .get("prompt_eval_duration")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            eval_count: parsed
+                .get("eval_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            eval_duration_ns: parsed
+                .get("eval_duration")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        })
+    } else {
+        None
+    };
+
+    let chunk = if content_delta.is_some()
+        || reasoning_delta.is_some()
+        || tool_call_deltas.is_some()
+        || finish_reason.is_some()
+    {
+        Some(StreamChunkPayload {
+            request_id: request_id.to_string(),
+            content_delta,
+            reasoning_delta,
+            tool_call_deltas,
+            finish_reason,
+        })
+    } else {
+        None
+    };
+
+    (chunk, timing)
 }
 
 fn parse_sse_chunk(request_id: &str, parsed: &Value) -> Option<StreamChunkPayload> {
@@ -617,16 +1022,6 @@ fn parse_sse_chunk(request_id: &str, parsed: &Value) -> Option<StreamChunkPayloa
     } else {
         None
     }
-}
-
-fn emit_parsed_sse_chunk(
-    app: &AppHandle,
-    request_id: &str,
-    parsed: &Value,
-) -> Option<StreamChunkPayload> {
-    let chunk = parse_sse_chunk(request_id, parsed)?;
-    let _ = app.emit("llm-stream-chunk", chunk.clone());
-    Some(chunk)
 }
 
 fn cleanup_stream(state: &State<'_, AppState>, request_id: &str) {
@@ -852,5 +1247,189 @@ mod tests {
         )
         .is_none());
         assert!(parse_sse_chunk("req-6", &json!({ "choices": [] })).is_none());
+    }
+
+    #[test]
+    fn resolves_ollama_native_api_url_from_v1_or_root() {
+        assert_eq!(
+            ollama_native_api_url("http://localhost:11434/v1", "chat"),
+            "http://localhost:11434/api/chat"
+        );
+        assert_eq!(
+            ollama_native_api_url("http://localhost:11434/v1/", "chat"),
+            "http://localhost:11434/api/chat"
+        );
+        assert_eq!(
+            ollama_native_api_url("http://127.0.0.1:11434", "chat"),
+            "http://127.0.0.1:11434/api/chat"
+        );
+        assert_eq!(
+            ollama_native_api_url("http://127.0.0.1:11434/", "/tags"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+    }
+
+    #[test]
+    fn builds_ollama_native_chat_and_once_payloads() {
+        let mut req = sample_request("http://localhost:11434/v1", Some("ollama"), true);
+        req.messages = vec![
+            json!({"role": "user", "content": "read foo.rs"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"foo.rs\"}"
+                        }
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "list_dir",
+                            "arguments": "not-json"
+                        }
+                    }
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1"}),
+        ];
+
+        let payload = build_ollama_native_chat_payload(&req);
+        assert_eq!(payload["model"], json!("qwen3-coder"));
+        assert_eq!(payload["stream"], json!(true));
+        assert_eq!(payload["think"], json!(false));
+        assert_eq!(payload["keep_alive"], json!("30m"));
+        assert_eq!(payload["options"]["num_ctx"], json!(32768));
+        assert!((payload["options"]["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert_eq!(payload["options"]["num_predict"], json!(4096));
+        assert_eq!(payload["tools"].as_array().unwrap().len(), 1);
+        assert!(payload.get("tool_choice").is_none());
+
+        assert_eq!(payload["messages"][1]["content"], json!(""));
+        assert_eq!(
+            payload["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            json!({"path": "foo.rs"})
+        );
+        assert_eq!(
+            payload["messages"][1]["tool_calls"][1]["function"]["arguments"],
+            json!({})
+        );
+        assert_eq!(payload["messages"][2]["content"], json!(""));
+
+        req.disable_thinking = false;
+        req.tools.clear();
+        let thinking_payload = build_ollama_native_chat_payload(&req);
+        assert_eq!(thinking_payload["think"], json!(true));
+        assert!(thinking_payload.get("tools").is_none());
+
+        let once_req = ChatOnceRequest {
+            base_url: "http://localhost:11434/v1".to_string(),
+            backend: Some("ollama".to_string()),
+            model: "qwen3-coder".to_string(),
+            temperature: 0.1,
+            context_window: 16384,
+            max_tokens: 512,
+            disable_thinking: true,
+            messages: vec![json!({"role": "user", "content": null})],
+        };
+        let once_payload = build_ollama_native_once_payload(&once_req);
+        assert_eq!(once_payload["stream"], json!(false));
+        assert_eq!(once_payload["think"], json!(false));
+        assert_eq!(once_payload["keep_alive"], json!("30m"));
+        assert_eq!(once_payload["options"]["num_ctx"], json!(16384));
+        assert_eq!(once_payload["options"]["num_predict"], json!(512));
+        assert_eq!(once_payload["messages"][0]["content"], json!(""));
+        assert!(once_payload.get("tools").is_none());
+    }
+
+    #[test]
+    fn parses_ollama_native_chunks_and_timing_stats() {
+        let (content_chunk, timing_none) = parse_ollama_native_chunk(
+            "req-1",
+            &json!({
+                "message": { "role": "assistant", "content": "Hello ", "thinking": "Step 1" },
+                "done": false
+            }),
+        );
+        let chunk = content_chunk.expect("expected content and thinking chunk");
+        assert_eq!(chunk.request_id, "req-1");
+        assert_eq!(chunk.content_delta.as_deref(), Some("Hello "));
+        assert_eq!(chunk.reasoning_delta.as_deref(), Some("Step 1"));
+        assert_eq!(chunk.tool_call_deltas, None);
+        assert_eq!(chunk.finish_reason, None);
+        assert_eq!(timing_none, None);
+
+        let (tool_chunk_opt, tool_timing) = parse_ollama_native_chunk(
+            "req-2",
+            &json!({
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "read_file",
+                                "arguments": { "path": "src/main.rs" }
+                            }
+                        },
+                        {
+                            "id": "call_explicit",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": { "path": "out.txt" }
+                            }
+                        }
+                    ]
+                },
+                "done": false
+            }),
+        );
+        assert_eq!(tool_timing, None);
+        let tool_chunk = tool_chunk_opt.expect("expected tool call chunk");
+        assert_eq!(tool_chunk.content_delta, None);
+        let deltas = tool_chunk.tool_call_deltas.expect("expected tool deltas");
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0]["index"], json!(0));
+        assert!(deltas[0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("ollama_call_0_"));
+        assert_eq!(deltas[0]["function"]["name"], json!("read_file"));
+        assert_eq!(
+            serde_json::from_str::<Value>(deltas[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({ "path": "src/main.rs" })
+        );
+        assert_eq!(deltas[1]["index"], json!(1));
+        assert_eq!(deltas[1]["id"], json!("call_explicit"));
+
+        let (done_chunk_opt, done_timing) = parse_ollama_native_chunk(
+            "req-3",
+            &json!({
+                "message": { "role": "assistant", "content": "" },
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 1420,
+                "prompt_eval_duration": 2320261438_u64,
+                "eval_count": 184,
+                "eval_duration": 2346938775_u64
+            }),
+        );
+        let done_chunk = done_chunk_opt.expect("expected done chunk");
+        assert_eq!(done_chunk.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            done_timing,
+            Some(OllamaTimingStats {
+                prompt_eval_count: 1420,
+                prompt_eval_duration_ns: 2320261438,
+                eval_count: 184,
+                eval_duration_ns: 2346938775,
+            })
+        );
     }
 }

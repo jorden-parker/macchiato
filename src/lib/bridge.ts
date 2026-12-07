@@ -224,6 +224,15 @@ export function pullOllamaModel(model: string): Promise<string> {
   return invoke<string>("pull_ollama_model", { model });
 }
 
+export function warmLocalModel(params: {
+  baseUrl: string;
+  backend?: RuntimeBackend;
+  model: string;
+  contextWindow: number;
+}): Promise<string> {
+  return invoke<string>("warm_local_model", params);
+}
+
 export function streamChatCompletion(request: {
   requestId: string;
   baseUrl: string;

@@ -28,9 +28,9 @@ const IGNORED_DIRECTORY_NAMES: &[&str] = &[
     "coverage",
 ];
 
-const DEFAULT_REPO_MAP_MAX_CHARS: usize = 2800;
+const DEFAULT_REPO_MAP_MAX_CHARS: usize = 1400;
 const MAX_REPO_MAP_FILE_BYTES: u64 = 256 * 1024;
-const MAX_PROJECT_RULES_CHARS: usize = 4000;
+const MAX_PROJECT_RULES_CHARS: usize = 2200;
 
 const KEY_FRAMEWORK_PACKAGES: &[&str] = &[
     "react",

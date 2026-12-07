@@ -23,8 +23,9 @@ describe("HARDWARE_PROFILES", () => {
     const llamaCppProfile = HARDWARE_PROFILES.find((profile) => profile.id === "llama-cpp-server");
 
     expect(m4Profile?.label).toContain("M4 Pro (48GB)");
+    expect(m4Profile?.subtitle).toContain("32K context");
     expect(m4Profile?.recommendedModel).toBe("qwen3-coder:30b");
-    expect(m4Profile?.contextWindow).toBe(65536);
+    expect(m4Profile?.contextWindow).toBe(32768);
     expect(m4Profile?.backend).toBe("ollama");
     expect(m4Profile?.adaptiveThinking).toBe(false);
     expect(m4Profile?.autoDiagnostics).toBe(true);
@@ -38,6 +39,7 @@ describe("HARDWARE_PROFILES", () => {
 
     expect(mlxProfile?.label).toContain("Pure MLX");
     expect(mlxProfile?.recommendedModel).toBe("mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit");
+    expect(mlxProfile?.contextWindow).toBe(32768);
     expect(mlxProfile?.backend).toBe("mlx");
     expect(mlxProfile?.adaptiveThinking).toBe(false);
     expect(mlxProfile?.autoDiagnostics).toBe(true);

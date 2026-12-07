@@ -36,6 +36,7 @@ import {
   startLocalRuntime,
   stopDevServer,
   stopLocalRuntime,
+  warmLocalModel,
 } from "./lib/bridge";
 import {
   compactConversationTurns,
@@ -132,6 +133,7 @@ export function App() {
   const [runtimeActionMessage, setRuntimeActionMessage] = useState<string | null>(null);
   const [runtimeActionError, setRuntimeActionError] = useState<string | null>(null);
   const runtimeTimersRef = useRef<number[]>([]);
+  const warmedModelKeyRef = useRef<string | null>(null);
 
   const appendActivityLog = useCallback((line: string) => {
     setRuntimeLogs((previous) => [...previous.slice(-159), `[agent] ${line}`]);
@@ -868,6 +870,36 @@ export function App() {
       runtimeActionError,
     ],
   );
+
+  useEffect(() => {
+    if (
+      !isTauriEnvironment() ||
+      runtimeDisplayState.phase !== "ready" ||
+      runtimeConfig.backend !== "ollama" ||
+      runtimeConfig.model.trim().length === 0
+    ) {
+      return;
+    }
+
+    const key = `${runtimeConfig.baseUrl}|${runtimeConfig.model}|${runtimeConfig.contextWindow}`;
+    if (warmedModelKeyRef.current === key) {
+      return;
+    }
+
+    warmedModelKeyRef.current = key;
+    void warmLocalModel({
+      baseUrl: runtimeConfig.baseUrl,
+      backend: runtimeConfig.backend,
+      model: runtimeConfig.model,
+      contextWindow: runtimeConfig.contextWindow,
+    }).catch(() => {});
+  }, [
+    runtimeConfig.backend,
+    runtimeConfig.baseUrl,
+    runtimeConfig.contextWindow,
+    runtimeConfig.model,
+    runtimeDisplayState.phase,
+  ]);
 
   const reserveTrafficLightSpace = isTauriEnvironment() && !isFullscreen;
 

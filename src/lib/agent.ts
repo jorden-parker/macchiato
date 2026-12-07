@@ -52,13 +52,13 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "list_dir",
-      description: "List files and subdirectories inside a workspace directory.",
+      description: "List files and subdirs in directory.",
       parameters: {
         type: "object",
         properties: {
           relative_path: {
             type: "string",
-            description: "Workspace-relative directory path. Omit for project root.",
+            description: "Relative dir path; omit for root.",
           },
         },
       },
@@ -68,7 +68,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "find_files",
-      description: "Find workspace files matching a glob or substring pattern.",
+      description: "Find files by glob or substring.",
       parameters: {
         type: "object",
         properties: {
@@ -83,7 +83,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "read_file",
-      description: "Read a file from the workspace with line numbers.",
+      description: "Read file contents with line numbers.",
       parameters: {
         type: "object",
         properties: {
@@ -99,7 +99,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "search_code",
-      description: "Search across workspace source files for a literal text match.",
+      description: "Search source files for literal text.",
       parameters: {
         type: "object",
         properties: {
@@ -114,8 +114,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "lookup_package_api",
-      description:
-        "Inspect an installed dependency's version and exported TypeScript/package APIs.",
+      description: "Inspect installed package version and TS APIs.",
       parameters: {
         type: "object",
         properties: {
@@ -130,7 +129,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "search_docs",
-      description: "Search built-in framework and modern web documentation recipes.",
+      description: "Search built-in framework/web doc recipes.",
       parameters: {
         type: "object",
         properties: {
@@ -144,7 +143,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "edit_file",
-      description: "Apply a surgical search-and-replace edit to an existing workspace file.",
+      description: "Surgical search-and-replace edit in a file.",
       parameters: {
         type: "object",
         properties: {
@@ -160,7 +159,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "multi_edit",
-      description: "Apply multiple search-and-replace edits sequentially to one workspace file.",
+      description: "Sequential search-and-replace edits in one file.",
       parameters: {
         type: "object",
         properties: {
@@ -185,7 +184,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "write_file",
-      description: "Create a new file or replace the full contents of a workspace file.",
+      description: "Create or overwrite a workspace file.",
       parameters: {
         type: "object",
         properties: {
@@ -200,7 +199,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "run_command",
-      description: "Run a shell command in the workspace (tests, typecheck, lint, build).",
+      description: "Run shell command (tests, lint, build).",
       parameters: {
         type: "object",
         properties: {
@@ -214,7 +213,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "get_dev_server_logs",
-      description: "Read recent stdout/stderr logs from running workspace dev servers.",
+      description: "Read recent logs from running dev servers.",
       parameters: {
         type: "object",
         properties: {
@@ -228,11 +227,11 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "open_preview",
-      description: "Open a localhost URL inside Macchiato's internal browser preview pane.",
+      description: "Open localhost URL in preview pane.",
       parameters: {
         type: "object",
         properties: {
-          url: { type: "string", description: "Localhost URL such as http://localhost:3000" },
+          url: { type: "string", description: "Localhost URL (http://localhost:3000)." },
         },
         required: ["url"],
       },
@@ -242,7 +241,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "remember_fact",
-      description: "Save a durable project convention or global user preference (no secrets).",
+      description: "Save project/user convention (no secrets).",
       parameters: {
         type: "object",
         properties: {
@@ -262,7 +261,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "forget_memory",
-      description: "Delete a saved memory entry by ID and scope.",
+      description: "Delete saved memory by ID and scope.",
       parameters: {
         type: "object",
         properties: {
@@ -277,7 +276,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "search_memory",
-      description: "Search saved project and global memories.",
+      description: "Search project and global memories.",
       parameters: {
         type: "object",
         properties: {

@@ -105,14 +105,17 @@ describe("selectKnowledgeCards", () => {
     const reactCard = cards.find((card) => card.id === "react-19");
     expect(reactCard?.bullets.join(" ")).toContain("useActionState");
     expect(reactCard?.bullets.join(" ")).toContain("useOptimistic");
+    expect(reactCard?.bullets.join(" ")).toContain("use()");
     expect(reactCard?.bullets.join(" ")).toContain("forwardRef");
 
     const nextCard = cards.find((card) => card.id === "nextjs-app-router");
     expect(nextCard?.bullets.join(" ")).toContain("params");
     expect(nextCard?.bullets.join(" ")).toContain("Server Components");
+    expect(nextCard?.bullets.join(" ")).toContain("'use client'");
     expect(nextCard?.bullets.join(" ")).toContain("revalidatePath");
 
     const twCard = cards.find((card) => card.id === "tailwind-v4");
+    expect(twCard?.bullets.join(" ")).toContain('@import "tailwindcss"');
     expect(twCard?.bullets.join(" ")).toContain("@theme");
     expect(twCard?.bullets.join(" ")).toContain("@custom-variant");
     expect(twCard?.bullets.join(" ")).toContain("@container");
@@ -121,7 +124,9 @@ describe("selectKnowledgeCards", () => {
     expect(shadcnCard?.bullets.join(" ")).toContain("uiAlias=@/components/ui");
     expect(shadcnCard?.bullets.join(" ")).toContain("rsc=true");
     expect(shadcnCard?.bullets.join(" ")).toContain("button, dialog, input");
+    expect(shadcnCard?.bullets.join(" ")).toContain("cn()");
     expect(shadcnCard?.bullets.join(" ")).toContain("bg-background");
+    expect(shadcnCard?.bullets.join(" ")).toContain("shadcn@latest");
   });
 
   it("emits React 18, Pages Router, and Tailwind v3 cards when older versions are pinned", () => {

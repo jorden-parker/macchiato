@@ -338,9 +338,9 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "react-18",
         title: "React 18 Standards",
         bullets: [
-          "Use React.forwardRef when forwarding refs to DOM nodes in React 18.",
-          "Obey Rules of Hooks strictly (top-level only, exhaustive effect dependencies, cleanups for subscriptions).",
-          "Use useTransition/useDeferredValue for non-urgent updates and keep render pure without side effects.",
+          "Forward DOM refs with React.forwardRef.",
+          "Follow Rules of Hooks (top-level only, exhaustive deps, cleanups).",
+          "Keep render pure; use useTransition/useDeferredValue for non-urgent UI.",
         ],
       });
     } else {
@@ -348,10 +348,10 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "react-19",
         title: "React 19 Standards",
         bullets: [
-          "Pass ref as a regular prop in function components instead of wrapping with forwardRef.",
-          "Use useActionState, useOptimistic, use(), and <form action={...}> for async form and mutation flows.",
-          "Adopt a React Compiler mindset: keep render pure and avoid premature useMemo/useCallback unless profiling proves a gain.",
-          "Follow Rules of Hooks strictly (no conditional hook calls, clean effect boundaries).",
+          "Accept ref as a regular prop; skip forwardRef.",
+          "Use useActionState, useOptimistic, use(), <form action={...}> for forms/mutations.",
+          "Keep render pure; avoid premature useMemo/useCallback.",
+          "Follow Rules of Hooks (top-level only, clean effects).",
         ],
       });
     }
@@ -363,8 +363,8 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "nextjs-pages",
         title: "Next.js Pages Router Standards",
         bullets: [
-          "Use getServerSideProps/getStaticProps for server data loading and pages/api/* for API routes.",
-          "Use next/image, next/link, next/font, and next/head with proper _app/_document conventions.",
+          "Use getServerSideProps/getStaticProps for data; pages/api/* for APIs.",
+          "Use next/image, next/link, next/font, next/head.",
         ],
       });
     } else {
@@ -372,10 +372,10 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "nextjs-app-router",
         title: "Next.js 15/16 App Router Standards",
         bullets: [
-          "Always await async request APIs: params, searchParams, cookies(), and headers().",
-          "Default to Server Components; add 'use client' only at interactive leaf components.",
-          "Validate Server Action inputs at the boundary (e.g. Zod) and call revalidatePath or revalidateTag after mutations.",
-          "Use next/image, next/link, and next/font; remember fetch() is uncached by default in Next.js 15+ unless opted in.",
+          "Await params, searchParams, cookies(), headers().",
+          "Default to Server Components; 'use client' on interactive leaves only.",
+          "Validate Server Actions (Zod); call revalidatePath/revalidateTag.",
+          "Use next/image, next/link, next/font; fetch() defaults uncached.",
         ],
       });
     }
@@ -389,8 +389,8 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "tailwind-v3",
         title: "Tailwind CSS v3 Standards",
         bullets: [
-          "Extend theme tokens in tailwind.config.{js,ts} and keep content globs accurate.",
-          "Use @tailwind base/components/utilities directives and darkMode: 'class' when toggled manually.",
+          "Configure theme/content in tailwind.config.{js,ts}.",
+          "Use @tailwind directives; darkMode: 'class' if toggled.",
         ],
       });
     } else {
@@ -398,9 +398,9 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
         id: "tailwind-v4",
         title: "Tailwind CSS v4 Standards",
         bullets: [
-          "Use CSS-first configuration: @import 'tailwindcss' and @theme design tokens with CSS custom properties.",
-          "Define custom variants with @custom-variant (e.g. dark mode) and use built-in @container queries.",
-          "Never invent a v3 tailwind.config.js file in a Tailwind v4 repository.",
+          'CSS-first config: @import "tailwindcss" and @theme CSS variables.',
+          "Use @custom-variant (e.g. dark) and built-in @container queries.",
+          "Do not create v3 tailwind.config.js.",
         ],
       });
     }
@@ -424,19 +424,19 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
 
     const installedSummary =
       shadcn && shadcn.installedComponents.length > 0
-        ? `Reuse already-installed components before creating duplicates: ${shadcn.installedComponents.join(", ")}.`
-        : "Reuse existing components in the project UI directory before creating duplicate primitives.";
+        ? `Reuse installedComponents: ${shadcn.installedComponents.join(", ")}.`
+        : "Reuse existing UI directory primitives before adding new ones.";
 
     cards.push({
       id: "shadcn-ui",
       title: "shadcn/ui Standards",
       bullets: [
         configHints.length > 0
-          ? `Honor workspace components.json settings (${configHints.join(", ")}).`
-          : "Honor the workspace components.json aliases, RSC setting, and icon library.",
+          ? `components.json: ${configHints.join(", ")}.`
+          : "Honor components.json aliases, RSC, and iconLibrary.",
         installedSummary,
-        "Compose classes with cn() (clsx + tailwind-merge) and semantic tokens (bg-background, text-foreground, text-muted-foreground, border-border, bg-primary).",
-        "Keep Radix/Base UI accessibility intact and add missing primitives via npx shadcn@latest add <component>.",
+        "Merge classes with cn(); use semantic tokens (bg-background, text-foreground, text-muted-foreground, border-border, bg-primary).",
+        "Preserve Radix/Base UI a11y; add missing primitives via npx shadcn@latest add <component>.",
       ],
     });
   }
@@ -446,8 +446,8 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
       id: "vue-nuxt",
       title: "Vue 3 / Nuxt Standards",
       bullets: [
-        "Prefer <script setup lang='ts'> with Composition API (ref, computed, watch) and typed defineProps/defineEmits.",
-        "In Nuxt, use auto-imported composables, useFetch/useAsyncData for SSR-safe data loading, and server/api/ routes.",
+        "Vue 3: <script setup lang='ts'> with ref/computed, typed defineProps/defineEmits.",
+        "Nuxt: useFetch/useAsyncData for SSR data and server/api/ routes.",
       ],
     });
   }
@@ -457,8 +457,8 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
       id: "svelte-5",
       title: "Svelte 5 / SvelteKit Standards",
       bullets: [
-        "Use Svelte 5 runes ($state, $derived, $effect, $props, $bindable) and snippets instead of legacy $: or export let.",
-        "In SvelteKit, load server data in +page.server.ts and mutate state via form actions.",
+        "Use runes ($state, $derived, $effect, $props) and snippets (no $: or export let).",
+        "SvelteKit: +page.server.ts loads and form actions.",
       ],
     });
   }
@@ -468,8 +468,8 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
       id: "astro",
       title: "Astro Standards",
       bullets: [
-        "Keep .astro templates zero-JS by default and hydrate interactive islands only with explicit client:* directives (client:load, client:visible).",
-        "Use typed Content Collections with Zod schemas for structured markdown/MDX content.",
+        "Astro Islands: zero-JS .astro by default; hydrate with client:load / client:visible only.",
+        "Use Zod-typed Content Collections for markdown/MDX.",
       ],
     });
   }
@@ -478,9 +478,9 @@ export function selectKnowledgeCards(stack: ProjectStackReport | null): Knowledg
     id: "modern-web-ts",
     title: "Modern Web & TypeScript Standards",
     bullets: [
-      "Use semantic HTML landmarks, native <button>/<a href> elements, and full keyboard focus/a11y support.",
-      "Prefer native <dialog> (.showModal()) and Popover API before custom portal or overlay hacks.",
-      "Write strict TypeScript without any; model variants with discriminated unions and narrow unknown inputs at boundaries.",
+      "Semantic HTML (<button>, <a href>, landmarks) + keyboard/a11y.",
+      "Prefer native <dialog>.showModal() and Popover API over custom overlays.",
+      "Strict TS (no any): discriminated unions; narrow unknown inputs.",
     ],
   });
 
