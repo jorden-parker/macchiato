@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatWorkspacePane } from "./components/ChatWorkspacePane";
@@ -88,6 +89,7 @@ export function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true);
   const [isRightPaneOpen, setIsRightPaneOpen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const [stack, setStack] = useState<ProjectStackReport | null>(null);
   const [fileTree, setFileTree] = useState<FileTreeEntry[]>([]);
@@ -755,16 +757,63 @@ export function App() {
     }
   }, [refreshRuntimeHealth, runtimeConfig.baseUrl, runtimeConfig.model]);
 
+  useEffect(() => {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+
+    let cancelled = false;
+    let unlistenResized: (() => void) | null = null;
+    const appWindow = getCurrentWindow();
+
+    const syncFullscreen = () => {
+      void appWindow
+        .isFullscreen()
+        .then((fullscreen) => {
+          if (!cancelled) {
+            setIsFullscreen(fullscreen);
+          }
+        })
+        .catch(() => {});
+    };
+
+    syncFullscreen();
+    void appWindow
+      .onResized(() => {
+        syncFullscreen();
+      })
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistenResized = unlisten;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenResized?.();
+    };
+  }, []);
+
+  const reserveTrafficLightSpace = isTauriEnvironment() && !isFullscreen;
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#12100e] text-[#f5efe8]">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-amber-100/10 bg-[#14110f] px-2.5 text-[11px] font-medium tracking-wide text-amber-200/75 select-none">
+      <div
+        data-tauri-drag-region
+        className={`relative flex h-9 shrink-0 items-center justify-between border-b border-amber-100/10 bg-[#14110f] pr-2.5 text-[11px] font-medium tracking-wide text-amber-200/75 select-none transition-[padding] duration-150 ${
+          reserveTrafficLightSpace ? "pl-[78px]" : "pl-2.5"
+        }`}
+      >
         <button
           type="button"
           onClick={() => setIsLeftSidebarOpen((previous) => !previous)}
           title="Toggle workspace sidebar (⌘B)"
           aria-label="Toggle workspace sidebar (⌘B)"
           aria-pressed={isLeftSidebarOpen}
-          className="rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
+          className="relative z-10 rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
         >
           {isLeftSidebarOpen ? (
             <PanelLeftClose className="h-4 w-4" />
@@ -773,7 +822,9 @@ export function App() {
           )}
         </button>
 
-        <span>Macchiato — Local Full-Stack AI Studio</span>
+        <span data-tauri-drag-region className="pointer-events-none absolute inset-x-0 text-center">
+          Macchiato — Local Full-Stack AI Studio
+        </span>
 
         <button
           type="button"
@@ -781,7 +832,7 @@ export function App() {
           title="Toggle preview pane (⌘⇧B)"
           aria-label="Toggle preview pane (⌘⇧B)"
           aria-pressed={isRightPaneOpen}
-          className="rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
+          className="relative z-10 rounded-md p-1 text-stone-400 transition hover:bg-amber-200/10 hover:text-amber-100"
         >
           {isRightPaneOpen ? (
             <PanelRightClose className="h-4 w-4" />
