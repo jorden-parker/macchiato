@@ -3,6 +3,7 @@ import type {
   ChatTurn,
   ConversationCheckpoint,
   FileEditOperation,
+  LiveStreamStatus,
   MascotMood,
   MemoryCategory,
   MemoryScope,
@@ -445,6 +446,8 @@ export interface AgentTurnCallbacks {
   onOpenPreviewUrl: (url: string) => void;
   onStreamIdAssigned: (requestId: string | null) => void;
   onCheckpointUpdated?: (checkpoint: ConversationCheckpoint) => void;
+  onStreamStatus?: (status: LiveStreamStatus | null) => void;
+  onActivityLog?: (line: string) => void;
 }
 
 const MAX_AGENT_ITERATIONS = 16;
@@ -519,69 +522,174 @@ export async function runAgentConversationTurn(params: {
 
   let combinedContent = "";
   const allToolRecords: ToolCallRecord[] = [];
+  const turnStartedAt = Date.now();
 
-  for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
-    callbacks.onMoodChange("brewing");
+  try {
+    for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
+      callbacks.onMoodChange("brewing");
 
-    const compactedMessages = compactWireMessagesIfNeeded(
-      wireMessages,
-      runtimeConfig.contextWindow,
-    );
-    const iterationDisableThinking = resolveDisableThinkingForIteration(runtimeConfig, iteration);
+      const compactedMessages = compactWireMessagesIfNeeded(
+        wireMessages,
+        runtimeConfig.contextWindow,
+      );
+      const iterationDisableThinking = resolveDisableThinkingForIteration(runtimeConfig, iteration);
+      let chunkCount = 0;
+      let reasoningBuffer = "";
 
-    const streamOutcome = await executeSingleStreamRound({
-      runtimeConfig,
-      disableThinking: iterationDisableThinking,
-      messages: compactedMessages,
-      onContentDelta: (delta) => {
-        combinedContent += delta;
-        callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
-      },
-      onStreamIdAssigned: callbacks.onStreamIdAssigned,
-    });
+      callbacks.onStreamStatus?.({
+        iteration: iteration + 1,
+        phase: "prefilling",
+        detail: "Sending prompt & prefilling context...",
+        startedAt: turnStartedAt,
+        chunkCount: 0,
+        activeToolNames: [],
+        reasoningSnippet: null,
+      });
+      callbacks.onActivityLog?.(
+        `Iteration ${iteration + 1}: waiting for ${runtimeConfig.model} (thinking ${iterationDisableThinking ? "off" : "on"})...`,
+      );
 
-    if (streamOutcome.error) {
-      callbacks.onMoodChange("error");
-      throw new Error(streamOutcome.error);
-    }
-
-    if (streamOutcome.cancelled || streamOutcome.toolCalls.length === 0) {
-      callbacks.onMoodChange("happy");
-      return { content: combinedContent, toolCalls: allToolRecords };
-    }
-
-    wireMessages.push({
-      role: "assistant",
-      content: streamOutcome.roundContent || null,
-      tool_calls: streamOutcome.toolCalls.map((call) => ({
-        id: call.id,
-        type: "function",
-        function: {
-          name: call.name,
-          arguments: call.argumentsText,
+      const streamOutcome = await executeSingleStreamRound({
+        runtimeConfig,
+        disableThinking: iterationDisableThinking,
+        messages: compactedMessages,
+        onReasoningDelta: (delta) => {
+          chunkCount += 1;
+          reasoningBuffer = (reasoningBuffer + delta).replace(/\s+/g, " ").trimStart();
+          if (reasoningBuffer.length > 300) {
+            reasoningBuffer = reasoningBuffer.slice(-300);
+          }
+          const reasoningSnippet =
+            reasoningBuffer.length > 140
+              ? `…${reasoningBuffer.slice(-139).trimStart()}`
+              : reasoningBuffer || null;
+          callbacks.onStreamStatus?.({
+            iteration: iteration + 1,
+            phase: "thinking",
+            detail: "Model is thinking...",
+            startedAt: turnStartedAt,
+            chunkCount,
+            activeToolNames: [],
+            reasoningSnippet,
+          });
         },
-      })),
-    });
-
-    const batches = partitionToolExecutionBatches(streamOutcome.toolCalls);
-    for (const batch of batches) {
-      const batchItems = batch.calls.map((toolCall) => {
-        const record: ToolCallRecord = {
-          id: toolCall.id,
-          name: toolCall.name,
-          argumentsJson: toolCall.argumentsText,
-          status: "running",
-        };
-        allToolRecords.push(record);
-        return { toolCall, record };
+        onToolCallDelta: (toolNames) => {
+          chunkCount += 1;
+          callbacks.onStreamStatus?.({
+            iteration: iteration + 1,
+            phase: "tool_call",
+            detail:
+              toolNames.length > 0
+                ? `Preparing tool: ${toolNames.join(", ")}...`
+                : "Preparing tool call...",
+            startedAt: turnStartedAt,
+            chunkCount,
+            activeToolNames: toolNames,
+            reasoningSnippet: null,
+          });
+        },
+        onContentDelta: (delta) => {
+          chunkCount += 1;
+          combinedContent += delta;
+          callbacks.onStreamStatus?.({
+            iteration: iteration + 1,
+            phase: "streaming",
+            detail: "Streaming response...",
+            startedAt: turnStartedAt,
+            chunkCount,
+            activeToolNames: [],
+            reasoningSnippet: null,
+          });
+          callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
+        },
+        onStreamIdAssigned: callbacks.onStreamIdAssigned,
       });
 
-      callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
+      if (streamOutcome.error) {
+        callbacks.onActivityLog?.(
+          `Iteration ${iteration + 1}: stream error — ${streamOutcome.error}`,
+        );
+        callbacks.onMoodChange("error");
+        throw new Error(streamOutcome.error);
+      }
 
-      if (batch.parallel) {
-        const outputs = await Promise.all(
-          batchItems.map(async ({ toolCall, record }) => {
-            const output = await executeToolWithGuardrails({
+      if (streamOutcome.cancelled || streamOutcome.toolCalls.length === 0) {
+        callbacks.onActivityLog?.(
+          streamOutcome.cancelled
+            ? `Iteration ${iteration + 1}: stream cancelled.`
+            : `Iteration ${iteration + 1}: completed response (${chunkCount} chunks).`,
+        );
+        callbacks.onMoodChange("happy");
+        return { content: combinedContent, toolCalls: allToolRecords };
+      }
+
+      wireMessages.push({
+        role: "assistant",
+        content: streamOutcome.roundContent || null,
+        tool_calls: streamOutcome.toolCalls.map((call) => ({
+          id: call.id,
+          type: "function",
+          function: {
+            name: call.name,
+            arguments: call.argumentsText,
+          },
+        })),
+      });
+
+      const batches = partitionToolExecutionBatches(streamOutcome.toolCalls);
+      for (const batch of batches) {
+        const batchItems = batch.calls.map((toolCall) => {
+          const record: ToolCallRecord = {
+            id: toolCall.id,
+            name: toolCall.name,
+            argumentsJson: toolCall.argumentsText,
+            status: "running",
+          };
+          allToolRecords.push(record);
+          return { toolCall, record };
+        });
+
+        const batchNames = batch.calls.map((call) => call.name);
+        callbacks.onStreamStatus?.({
+          iteration: iteration + 1,
+          phase: "running_tools",
+          detail: `Running ${batchNames.join(", ")}...`,
+          startedAt: turnStartedAt,
+          chunkCount,
+          activeToolNames: batchNames,
+          reasoningSnippet: null,
+        });
+        callbacks.onActivityLog?.(
+          `Iteration ${iteration + 1}: running ${batch.parallel ? "parallel " : ""}${batchNames.join(", ")}`,
+        );
+
+        callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
+
+        if (batch.parallel) {
+          const outputs = await Promise.all(
+            batchItems.map(async ({ toolCall, record }) => {
+              const output = await executeToolWithGuardrails({
+                record,
+                approvalMode,
+                projectStack,
+                runtimeConfig,
+                callbacks,
+              });
+              callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
+              return { toolCallId: toolCall.id, output };
+            }),
+          );
+
+          for (const result of outputs) {
+            wireMessages.push({
+              role: "tool",
+              tool_call_id: result.toolCallId,
+              content: result.output,
+            });
+          }
+        } else {
+          for (const { toolCall, record } of batchItems) {
+            const executionOutput = await executeToolWithGuardrails({
               record,
               approvalMode,
               projectStack,
@@ -589,45 +697,29 @@ export async function runAgentConversationTurn(params: {
               callbacks,
             });
             callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
-            return { toolCallId: toolCall.id, output };
-          }),
-        );
-
-        for (const result of outputs) {
-          wireMessages.push({
-            role: "tool",
-            tool_call_id: result.toolCallId,
-            content: result.output,
-          });
-        }
-      } else {
-        for (const { toolCall, record } of batchItems) {
-          const executionOutput = await executeToolWithGuardrails({
-            record,
-            approvalMode,
-            projectStack,
-            runtimeConfig,
-            callbacks,
-          });
-          callbacks.onAssistantUpdate(combinedContent, [...allToolRecords]);
-          wireMessages.push({
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: executionOutput,
-          });
+            wireMessages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              content: executionOutput,
+            });
+          }
         }
       }
     }
-  }
 
-  callbacks.onMoodChange("happy");
-  return { content: combinedContent, toolCalls: allToolRecords };
+    callbacks.onMoodChange("happy");
+    return { content: combinedContent, toolCalls: allToolRecords };
+  } finally {
+    callbacks.onStreamStatus?.(null);
+  }
 }
 
 async function executeSingleStreamRound(params: {
   runtimeConfig: RuntimeConfig;
   disableThinking: boolean;
   messages: Array<Record<string, unknown>>;
+  onReasoningDelta?: (delta: string) => void;
+  onToolCallDelta?: (toolNames: string[]) => void;
   onContentDelta: (delta: string) => void;
   onStreamIdAssigned: (requestId: string | null) => void;
 }): Promise<{
@@ -636,7 +728,15 @@ async function executeSingleStreamRound(params: {
   cancelled: boolean;
   error: string | null;
 }> {
-  const { runtimeConfig, disableThinking, messages, onContentDelta, onStreamIdAssigned } = params;
+  const {
+    runtimeConfig,
+    disableThinking,
+    messages,
+    onReasoningDelta,
+    onToolCallDelta,
+    onContentDelta,
+    onStreamIdAssigned,
+  } = params;
   const requestId = crypto.randomUUID();
   onStreamIdAssigned(requestId);
 
@@ -672,6 +772,9 @@ async function executeSingleStreamRound(params: {
         if (payload.requestId !== requestId) {
           return;
         }
+        if (payload.reasoningDelta) {
+          onReasoningDelta?.(payload.reasoningDelta);
+        }
         if (payload.contentDelta) {
           roundContent += payload.contentDelta;
           onContentDelta(payload.contentDelta);
@@ -695,6 +798,11 @@ async function executeSingleStreamRound(params: {
             }
             toolCallByIndex.set(index, existing);
           }
+          const activeToolNames = Array.from(toolCallByIndex.entries())
+            .sort(([left], [right]) => left - right)
+            .map(([, value]) => value.name.trim())
+            .filter((name) => name.length > 0);
+          onToolCallDelta?.(activeToolNames);
         }
       }),
       listenToStreamFinished((payload) => {

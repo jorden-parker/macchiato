@@ -27,6 +27,7 @@ import type {
   ContextUsageMetrics,
   ConversationCheckpoint,
   FileSnapshot,
+  LiveStreamStatus,
   MascotMood,
   PendingApproval,
   PlaybookId,
@@ -57,12 +58,14 @@ interface ChatWorkspacePaneProps {
   pendingApproval: PendingApproval | null;
   snapshots: FileSnapshot[];
   isStreaming: boolean;
+  liveStreamStatus: LiveStreamStatus | null;
   hasWorkspace: boolean;
   onTogglePlaybook: (id: PlaybookId) => void;
   onToggleApprovalMode: () => void;
   onOpenSettings: () => void;
   onStartLocalRuntime: () => void;
   onPullOllamaModel: () => void;
+  onClearRuntimeLogs: () => void;
   onSendMessage: (text: string) => void;
   onStopStreaming: () => void;
   onRestoreSnapshot: (snapshotId: string) => void;
@@ -301,12 +304,14 @@ export function ChatWorkspacePane({
   pendingApproval,
   snapshots,
   isStreaming,
+  liveStreamStatus,
   hasWorkspace,
   onTogglePlaybook,
   onToggleApprovalMode,
   onOpenSettings,
   onStartLocalRuntime,
   onPullOllamaModel,
+  onClearRuntimeLogs,
   onSendMessage,
   onStopStreaming,
   onRestoreSnapshot,
@@ -319,9 +324,10 @@ export function ChatWorkspacePane({
   const [draft, setDraft] = useState("");
   const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
   const [isCheckpointExpanded, setIsCheckpointExpanded] = useState(false);
-  const [showBannerLogs, setShowBannerLogs] = useState(false);
+  const [isLogsDrawerOpen, setIsLogsDrawerOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const bannerLogRef = useRef<HTMLPreElement | null>(null);
+  const logsConsoleRef = useRef<HTMLPreElement | null>(null);
 
   useEffect(() => {
     if (turns.length > 0 || pendingApproval !== null || isStreaming) {
@@ -330,16 +336,29 @@ export function ChatWorkspacePane({
   }, [turns.length, pendingApproval, isStreaming]);
 
   useEffect(() => {
+    if (!isStreaming) {
+      return;
+    }
+    setNowMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 500);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isStreaming]);
+
+  useEffect(() => {
     if (runtimeDisplayState.phase === "error" && runtimeLogs.length > 0) {
-      setShowBannerLogs(true);
+      setIsLogsDrawerOpen(true);
     }
   }, [runtimeDisplayState.phase, runtimeLogs.length]);
 
   useEffect(() => {
-    if (showBannerLogs && runtimeLogs.length > 0 && bannerLogRef.current) {
-      bannerLogRef.current.scrollTop = bannerLogRef.current.scrollHeight;
+    if (isLogsDrawerOpen && runtimeLogs.length > 0 && logsConsoleRef.current) {
+      logsConsoleRef.current.scrollTop = logsConsoleRef.current.scrollHeight;
     }
-  }, [showBannerLogs, runtimeLogs]);
+  }, [isLogsDrawerOpen, runtimeLogs]);
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
@@ -444,6 +463,29 @@ export function ChatWorkspacePane({
             <Trash2 className="h-3.5 w-3.5" />
             Clear
           </button>
+
+          <button
+            type="button"
+            onClick={() => setIsLogsDrawerOpen((previous) => !previous)}
+            aria-expanded={isLogsDrawerOpen}
+            title="Toggle live runtime & request logs"
+            className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+              isLogsDrawerOpen
+                ? "border-amber-400/45 bg-amber-500/20 text-amber-100"
+                : "border-amber-100/10 bg-[#191512] text-stone-300 hover:border-amber-200/25 hover:text-amber-50"
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5 text-amber-300/90" />
+            <span>Logs</span>
+            {isStreaming && (
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+            )}
+            {runtimeLogs.length > 0 && (
+              <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] text-amber-200">
+                {runtimeLogs.length}
+              </span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -539,6 +581,51 @@ export function ChatWorkspacePane({
         </div>
       </div>
 
+      {isLogsDrawerOpen && (
+        <div className="border-b border-amber-100/10 bg-[#0d0b0a]">
+          <div className="flex items-center justify-between gap-2 border-b border-amber-100/10 bg-[#14110f] px-4 py-1.5">
+            <div className="flex items-center gap-2">
+              <Terminal className="h-3.5 w-3.5 text-amber-300" />
+              <span className="text-[11px] font-semibold text-amber-100">
+                Live Runtime &amp; Request Logs
+              </span>
+              <span className="rounded-full border border-amber-100/10 bg-[#191512] px-1.5 py-0.2 font-mono text-[10px] text-stone-400">
+                {runtimeLogs.length}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onClearRuntimeLogs}
+                disabled={runtimeLogs.length === 0}
+                className="rounded-md border border-amber-100/10 bg-[#191512] px-2 py-0.5 text-[10px] font-medium text-stone-300 transition hover:border-amber-200/25 hover:text-amber-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsLogsDrawerOpen(false)}
+                aria-label="Close logs console"
+                className="flex items-center gap-1 rounded-md border border-amber-100/10 bg-[#191512] px-2 py-0.5 text-[10px] font-medium text-stone-300 transition hover:border-amber-200/25 hover:text-amber-50"
+              >
+                <X className="h-3 w-3" />
+                Close
+              </button>
+            </div>
+          </div>
+
+          <pre
+            ref={logsConsoleRef}
+            className="max-h-44 overflow-y-auto px-4 py-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-stone-300"
+          >
+            {runtimeLogs.length > 0
+              ? runtimeLogs.join("\n")
+              : "No runtime or request logs yet. Output from the local runtime, model requests, and agent iterations appears here in real time."}
+          </pre>
+        </div>
+      )}
+
       {runtimeDisplayState.showBanner && (
         <div className="border-b border-amber-100/10 bg-[#14110f]/80 px-4 py-2">
           <div
@@ -584,10 +671,10 @@ export function ChatWorkspacePane({
                 {runtimeLogs.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setShowBannerLogs((previous) => !previous)}
+                    onClick={() => setIsLogsDrawerOpen((previous) => !previous)}
                     className="inline-flex items-center gap-1 rounded-lg border border-amber-100/15 bg-[#191512] px-2 py-1 text-[11px] font-medium text-stone-300 transition hover:border-amber-200/30 hover:text-amber-100"
                   >
-                    {showBannerLogs ? (
+                    {isLogsDrawerOpen ? (
                       <ChevronDown className="h-3 w-3" />
                     ) : (
                       <ChevronRight className="h-3 w-3" />
@@ -613,15 +700,6 @@ export function ChatWorkspacePane({
                   style={{ width: `${runtimeDisplayState.progressPercent}%` }}
                 />
               </div>
-            )}
-
-            {showBannerLogs && runtimeLogs.length > 0 && (
-              <pre
-                ref={bannerLogRef}
-                className="mt-2 max-h-32 overflow-y-auto rounded-lg border border-amber-100/10 bg-[#0d0a08] p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-stone-300"
-              >
-                {runtimeLogs.join("\n")}
-              </pre>
             )}
           </div>
         </div>
@@ -675,7 +753,7 @@ export function ChatWorkspacePane({
           </div>
         )}
 
-        {turns.map((turn) => {
+        {turns.map((turn, turnIndex) => {
           if (turn.role === "user") {
             return (
               <div key={turn.id} className="flex justify-end">
@@ -685,6 +763,11 @@ export function ChatWorkspacePane({
               </div>
             );
           }
+
+          const isActiveStreamingTurn = isStreaming && turnIndex === turns.length - 1;
+          const elapsedSeconds = liveStreamStatus
+            ? Math.max(0, (nowMs - liveStreamStatus.startedAt) / 1000).toFixed(1)
+            : null;
 
           return (
             <div key={turn.id} className="space-y-2.5">
@@ -711,6 +794,40 @@ export function ChatWorkspacePane({
                       />
                     );
                   })}
+                </div>
+              )}
+
+              {isActiveStreamingTurn && (
+                <div className="rounded-xl border border-amber-400/25 bg-[#161311] px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+                      <span className="truncate text-[11px] font-medium text-amber-100">
+                        {liveStreamStatus?.detail ?? "Preparing request..."}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-stone-400">
+                      {elapsedSeconds !== null && <span>{elapsedSeconds}s</span>}
+                      {liveStreamStatus && liveStreamStatus.chunkCount > 0 && (
+                        <span>{liveStreamStatus.chunkCount} chunks</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsLogsDrawerOpen(true)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-100/15 bg-[#191512] px-2 py-0.5 font-sans text-[10px] font-medium text-amber-200 transition hover:border-amber-300/35 hover:bg-[#211b17]"
+                      >
+                        <Terminal className="h-3 w-3" />
+                        Logs
+                      </button>
+                    </div>
+                  </div>
+
+                  {liveStreamStatus?.phase === "thinking" && liveStreamStatus.reasoningSnippet && (
+                    <div className="mt-1.5 truncate border-t border-amber-100/10 pt-1.5 text-[11px] italic text-stone-400">
+                      {liveStreamStatus.reasoningSnippet}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -241,3 +241,20 @@ export interface ContextUsageMetrics {
   compactedTurnCount: number;
   activeTurnCount: number;
 }
+
+export type LiveStreamPhase =
+  | "prefilling"
+  | "thinking"
+  | "streaming"
+  | "tool_call"
+  | "running_tools";
+
+export interface LiveStreamStatus {
+  iteration: number;
+  phase: LiveStreamPhase;
+  detail: string;
+  startedAt: number;
+  chunkCount: number;
+  activeToolNames: string[];
+  reasoningSnippet: string | null;
+}

@@ -51,6 +51,7 @@ pub struct ChatOnceRequest {
 struct StreamChunkPayload {
     request_id: String,
     content_delta: Option<String>,
+    reasoning_delta: Option<String>,
     tool_call_deltas: Option<Vec<Value>>,
     finish_reason: Option<String>,
 }
@@ -282,6 +283,29 @@ pub async fn stream_chat_completion(
 
     let endpoint = format!("{}/chat/completions", validated_base_url);
     let payload = build_chat_completion_payload(&request);
+    let backend = resolve_backend(request.backend.as_deref(), &request.base_url);
+    let started_at = std::time::Instant::now();
+    let prompt_chars: usize = request.messages.iter().map(|m| m.to_string().len()).sum();
+    let est_tokens = (prompt_chars as f64 / 3.8).ceil() as usize;
+    crate::runtime::emit_runtime_log(
+        &app,
+        "llm",
+        &format!(
+            "POST {} (model={}, backend={}, {} msgs, ~{} est. tokens, {} tools, think={})",
+            endpoint,
+            request.model,
+            backend,
+            request.messages.len(),
+            est_tokens,
+            request.tools.len(),
+            if request.disable_thinking {
+                "off"
+            } else {
+                "on"
+            }
+        ),
+        false,
+    );
 
     let first_attempt = state
         .http_client
@@ -309,12 +333,25 @@ pub async fn stream_chat_completion(
     };
 
     let response = match response_result {
-        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) if resp.status().is_success() => {
+            crate::runtime::emit_runtime_log(
+                &app,
+                "llm",
+                &format!(
+                    "HTTP {} in {:.2}s — waiting for first token (model load / prompt prefill)...",
+                    resp.status().as_u16(),
+                    started_at.elapsed().as_secs_f64()
+                ),
+                false,
+            );
+            resp
+        }
         Ok(resp) => {
             let status = resp.status();
             let body_text = resp.text().await.unwrap_or_default();
             cleanup_stream(&state, &request.request_id);
             let message = format!("Local runtime error ({}): {}", status, body_text);
+            crate::runtime::emit_runtime_log(&app, "llm", &message, false);
             let _ = app.emit(
                 "llm-stream-finished",
                 StreamFinishedPayload {
@@ -328,6 +365,7 @@ pub async fn stream_chat_completion(
         Err(err) => {
             cleanup_stream(&state, &request.request_id);
             let message = format!("Failed to connect to local runtime: {}", err);
+            crate::runtime::emit_runtime_log(&app, "llm", &message, false);
             let _ = app.emit(
                 "llm-stream-finished",
                 StreamFinishedPayload {
@@ -344,6 +382,12 @@ pub async fn stream_chat_completion(
     let mut line_buffer = String::new();
     let mut was_cancelled = false;
     let mut stream_error: Option<String> = None;
+    let mut first_token_seen = false;
+    let mut chunk_count: usize = 0;
+    let mut content_chunks: usize = 0;
+    let mut reasoning_chunks: usize = 0;
+    let mut tool_chunks: usize = 0;
+    let mut last_finish_reason: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -367,7 +411,44 @@ pub async fn stream_chat_completion(
                                 break;
                             }
                             if let Ok(parsed) = serde_json::from_str::<Value>(data_str) {
-                                emit_parsed_sse_chunk(&app, &request.request_id, &parsed);
+                                if let Some(chunk) = emit_parsed_sse_chunk(&app, &request.request_id, &parsed) {
+                                    chunk_count += 1;
+                                    let has_content = chunk.content_delta.as_deref().is_some_and(|s| !s.is_empty());
+                                    let has_reasoning = chunk.reasoning_delta.as_deref().is_some_and(|s| !s.is_empty());
+                                    let has_tool = chunk.tool_call_deltas.as_ref().is_some_and(|t| !t.is_empty());
+                                    if has_content {
+                                        content_chunks += 1;
+                                    }
+                                    if has_reasoning {
+                                        reasoning_chunks += 1;
+                                    }
+                                    if has_tool {
+                                        tool_chunks += 1;
+                                    }
+                                    if let Some(reason) = chunk.finish_reason.as_ref() {
+                                        last_finish_reason = Some(reason.clone());
+                                    }
+                                    if !first_token_seen && (has_content || has_reasoning || has_tool) {
+                                        first_token_seen = true;
+                                        let kind = if has_tool {
+                                            "tool call"
+                                        } else if has_reasoning {
+                                            "reasoning"
+                                        } else {
+                                            "response"
+                                        };
+                                        crate::runtime::emit_runtime_log(
+                                            &app,
+                                            "llm",
+                                            &format!(
+                                                "First {} chunk in {:.2}s — streaming...",
+                                                kind,
+                                                started_at.elapsed().as_secs_f64()
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -380,6 +461,23 @@ pub async fn stream_chat_completion(
             }
         }
     }
+
+    let elapsed = started_at.elapsed().as_secs_f64();
+    let summary = if was_cancelled {
+        format!(
+            "Stream cancelled after {:.2}s ({} chunks).",
+            elapsed, chunk_count
+        )
+    } else if let Some(ref err) = stream_error {
+        format!("Stream error after {:.2}s: {}", elapsed, err)
+    } else {
+        let reason = last_finish_reason.as_deref().unwrap_or("none");
+        format!(
+            "Completed in {:.2}s (reason={}, {} chunks: {} text, {} reasoning, {} tool).",
+            elapsed, reason, chunk_count, content_chunks, reasoning_chunks, tool_chunks
+        )
+    };
+    crate::runtime::emit_runtime_log(&app, "llm", &summary, false);
 
     cleanup_stream(&state, &request.request_id);
     let _ = app.emit(
@@ -467,40 +565,68 @@ pub async fn complete_chat_once(
     Ok(content.to_string())
 }
 
-fn emit_parsed_sse_chunk(app: &AppHandle, request_id: &str, parsed: &Value) {
-    let Some(choice) = parsed
+fn parse_sse_chunk(request_id: &str, parsed: &Value) -> Option<StreamChunkPayload> {
+    let choice = parsed
         .get("choices")
         .and_then(|value| value.as_array())
-        .and_then(|array| array.first())
-    else {
-        return;
-    };
+        .and_then(|array| array.first())?;
 
     let delta = choice.get("delta");
     let content_delta = delta
         .and_then(|value| value.get("content"))
         .and_then(|value| value.as_str())
+        .filter(|text| !text.is_empty())
+        .map(|text| text.to_string());
+    let reasoning_delta = delta
+        .and_then(|value| {
+            value
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    value
+                        .get("reasoning")
+                        .and_then(|v| v.as_str())
+                        .filter(|text| !text.is_empty())
+                })
+        })
         .map(|text| text.to_string());
     let tool_call_deltas = delta
         .and_then(|value| value.get("tool_calls"))
         .and_then(|value| value.as_array())
+        .filter(|array| !array.is_empty())
         .cloned();
     let finish_reason = choice
         .get("finish_reason")
         .and_then(|value| value.as_str())
+        .filter(|reason| !reason.is_empty())
         .map(|reason| reason.to_string());
 
-    if content_delta.is_some() || tool_call_deltas.is_some() || finish_reason.is_some() {
-        let _ = app.emit(
-            "llm-stream-chunk",
-            StreamChunkPayload {
-                request_id: request_id.to_string(),
-                content_delta,
-                tool_call_deltas,
-                finish_reason,
-            },
-        );
+    if content_delta.is_some()
+        || reasoning_delta.is_some()
+        || tool_call_deltas.is_some()
+        || finish_reason.is_some()
+    {
+        Some(StreamChunkPayload {
+            request_id: request_id.to_string(),
+            content_delta,
+            reasoning_delta,
+            tool_call_deltas,
+            finish_reason,
+        })
+    } else {
+        None
     }
+}
+
+fn emit_parsed_sse_chunk(
+    app: &AppHandle,
+    request_id: &str,
+    parsed: &Value,
+) -> Option<StreamChunkPayload> {
+    let chunk = parse_sse_chunk(request_id, parsed)?;
+    let _ = app.emit("llm-stream-chunk", chunk.clone());
+    Some(chunk)
 }
 
 fn cleanup_stream(state: &State<'_, AppState>, request_id: &str) {
@@ -637,5 +763,94 @@ mod tests {
             llama_payload["chat_template_kwargs"]["enable_thinking"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn parses_sse_chunk_content_reasoning_tool_calls_and_finish_reason() {
+        let content_chunk = parse_sse_chunk(
+            "req-1",
+            &json!({
+                "choices": [{
+                    "delta": { "content": "Hello" },
+                    "finish_reason": null
+                }]
+            }),
+        )
+        .expect("expected content chunk");
+        assert_eq!(content_chunk.request_id, "req-1");
+        assert_eq!(content_chunk.content_delta.as_deref(), Some("Hello"));
+        assert_eq!(content_chunk.reasoning_delta, None);
+        assert_eq!(content_chunk.tool_call_deltas, None);
+        assert_eq!(content_chunk.finish_reason, None);
+
+        let reasoning_content_chunk = parse_sse_chunk(
+            "req-2",
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning_content": "Let me think" }
+                }]
+            }),
+        )
+        .expect("expected reasoning_content chunk");
+        assert_eq!(
+            reasoning_content_chunk.reasoning_delta.as_deref(),
+            Some("Let me think")
+        );
+        assert_eq!(reasoning_content_chunk.content_delta, None);
+
+        let reasoning_fallback_chunk = parse_sse_chunk(
+            "req-3",
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning": "Fallback thought" }
+                }]
+            }),
+        )
+        .expect("expected reasoning fallback chunk");
+        assert_eq!(
+            reasoning_fallback_chunk.reasoning_delta.as_deref(),
+            Some("Fallback thought")
+        );
+
+        let tool_and_finish_chunk = parse_sse_chunk(
+            "req-4",
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "function": { "name": "read_file", "arguments": "{}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        )
+        .expect("expected tool and finish_reason chunk");
+        assert_eq!(
+            tool_and_finish_chunk.tool_call_deltas,
+            Some(vec![json!({
+                "index": 0,
+                "id": "call_1",
+                "function": { "name": "read_file", "arguments": "{}" }
+            })])
+        );
+        assert_eq!(
+            tool_and_finish_chunk.finish_reason.as_deref(),
+            Some("tool_calls")
+        );
+
+        assert!(parse_sse_chunk(
+            "req-5",
+            &json!({
+                "choices": [{
+                    "delta": { "role": "assistant", "content": "" },
+                    "finish_reason": null
+                }]
+            }),
+        )
+        .is_none());
+        assert!(parse_sse_chunk("req-6", &json!({ "choices": [] })).is_none());
     }
 }

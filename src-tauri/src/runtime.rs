@@ -1300,7 +1300,7 @@ fn append_runtime_log(app: &AppHandle, stream: &str, line: &str, replace_last: b
     };
 }
 
-fn emit_runtime_log(app: &AppHandle, stream: &str, line: &str, replace_last: bool) {
+pub(crate) fn emit_runtime_log(app: &AppHandle, stream: &str, line: &str, replace_last: bool) {
     append_runtime_log(app, stream, line, replace_last);
     let _ = app.emit(
         "runtime-process-log",

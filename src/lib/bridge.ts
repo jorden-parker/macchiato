@@ -28,6 +28,7 @@ import type {
 export interface StreamChunkEvent {
   requestId: string;
   contentDelta: string | null;
+  reasoningDelta?: string | null;
   toolCallDeltas: Array<{
     index?: number;
     id?: string;

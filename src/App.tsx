@@ -56,6 +56,7 @@ import type {
   FileSnapshot,
   FileTreeEntry,
   InstalledRuntimesReport,
+  LiveStreamStatus,
   ManagedRuntimeStatus,
   MascotMood,
   MemoryCategory,
@@ -114,6 +115,7 @@ export function App() {
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
   const [memories, setMemories] = useState<MemorySnapshot | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [liveStreamStatus, setLiveStreamStatus] = useState<LiveStreamStatus | null>(null);
   const activeStreamIdRef = useRef<string | null>(null);
 
   const [previewUrl, setPreviewUrl] = useState("http://localhost:3000");
@@ -130,6 +132,14 @@ export function App() {
   const [runtimeActionMessage, setRuntimeActionMessage] = useState<string | null>(null);
   const [runtimeActionError, setRuntimeActionError] = useState<string | null>(null);
   const runtimeTimersRef = useRef<number[]>([]);
+
+  const appendActivityLog = useCallback((line: string) => {
+    setRuntimeLogs((previous) => [...previous.slice(-159), `[agent] ${line}`]);
+  }, []);
+
+  const handleClearRuntimeLogs = useCallback(() => {
+    setRuntimeLogs([]);
+  }, []);
 
   const refreshRuntimeHealth = useCallback(async (targetUrl: string, silent = false) => {
     if (!isTauriEnvironment()) {
@@ -505,6 +515,8 @@ export function App() {
             latestCheckpoint = next;
             setCheckpoint(next);
           },
+          onStreamStatus: setLiveStreamStatus,
+          onActivityLog: appendActivityLog,
         },
       });
 
@@ -554,6 +566,7 @@ export function App() {
       );
     } finally {
       setIsStreaming(false);
+      setLiveStreamStatus(null);
       activeStreamIdRef.current = null;
     }
   };
@@ -659,6 +672,7 @@ export function App() {
       pendingApproval.resolve(false);
     }
     setIsStreaming(false);
+    setLiveStreamStatus(null);
     setMood("idle");
   };
 
@@ -935,6 +949,7 @@ export function App() {
           pendingApproval={pendingApproval}
           snapshots={snapshots}
           isStreaming={isStreaming}
+          liveStreamStatus={liveStreamStatus}
           hasWorkspace={stack !== null}
           onTogglePlaybook={handleTogglePlaybook}
           onToggleApprovalMode={() =>
@@ -943,6 +958,7 @@ export function App() {
           onOpenSettings={() => setIsSettingsOpen(true)}
           onStartLocalRuntime={handleStartLocalRuntime}
           onPullOllamaModel={handlePullOllamaModel}
+          onClearRuntimeLogs={handleClearRuntimeLogs}
           onSendMessage={(text) => void handleSendMessage(text)}
           onStopStreaming={handleStopStreaming}
           onRestoreSnapshot={(id) => void handleRestoreSnapshot(id)}
