@@ -12,6 +12,7 @@ import type { StreamChunkEvent, StreamFinishedEvent } from "./bridge";
 import { createRuntimeConfigFromProfile } from "./profiles";
 
 const bridgeMocks = vi.hoisted(() => ({
+  listWorkspaceDirectory: vi.fn(),
   completeChatOnce: vi.fn(),
   isTauriEnvironment: vi.fn(() => false),
   listenToStreamChunks: vi.fn(),
@@ -23,6 +24,7 @@ vi.mock("./bridge", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./bridge")>();
   return {
     ...actual,
+    listWorkspaceDirectory: bridgeMocks.listWorkspaceDirectory,
     completeChatOnce: bridgeMocks.completeChatOnce,
     isTauriEnvironment: bridgeMocks.isTauriEnvironment,
     listenToStreamChunks: bridgeMocks.listenToStreamChunks,
@@ -281,7 +283,7 @@ describe("compactWireMessagesIfNeeded", () => {
   });
 });
 
-describe("runAgentConversationTurn context & compaction integration", () => {
+describe("runAgentConversationTurn integration", () => {
   let chunkHandler: ((payload: StreamChunkEvent) => void) | null = null;
   let finishHandler: ((payload: StreamFinishedEvent) => void) | null = null;
 
@@ -321,6 +323,143 @@ describe("runAgentConversationTurn context & compaction integration", () => {
         });
       },
     );
+  });
+
+  const listCall =
+    "<function=list_dir>\n<parameter=relative_path>\n.\n</parameter>\n</function>\n</tool_call>";
+
+  function replay(
+    text: string,
+    options: {
+      reason?: string | null;
+      cancelled?: boolean;
+      error?: string;
+      native?: StreamChunkEvent["toolCallDeltas"];
+      backend?: RuntimeConfig["backend"];
+    } = {},
+  ) {
+    bridgeMocks.streamChatCompletion.mockImplementationOnce(async ({ requestId }) => {
+      for (const contentDelta of [text.slice(0, 3), text.slice(3)]) {
+        chunkHandler?.({ requestId, contentDelta, toolCallDeltas: null, finishReason: null });
+      }
+      chunkHandler?.({
+        requestId,
+        contentDelta: null,
+        toolCallDeltas: options.native ?? null,
+        finishReason: options.reason === undefined ? "stop" : options.reason,
+      });
+      finishHandler?.({
+        requestId,
+        cancelled: options.cancelled ?? false,
+        error: options.error ?? null,
+      });
+    });
+    const onAssistantUpdate = vi.fn();
+    const result = runAgentConversationTurn({
+      history: [buildTurn({ role: "user", content: "List files" })],
+      runtimeConfig: {
+        ...createRuntimeConfigFromProfile("mlx-local-server"),
+        backend: options.backend ?? "mlx",
+      },
+      activePlaybooks: [],
+      projectStack: null,
+      approvalMode: "ask",
+      callbacks: {
+        onAssistantUpdate,
+        onMoodChange: vi.fn(),
+        onRequestApproval: vi.fn(),
+        onWorkspaceMutated: vi.fn(),
+        onOpenPreviewUrl: vi.fn(),
+        onStreamIdAssigned: vi.fn(),
+      },
+    });
+    return { result, onAssistantUpdate };
+  }
+
+  it.each([listCall, `<tool_call>\n${listCall}`])(
+    "recovers a whole MLX list call: %s",
+    async (text) => {
+      bridgeMocks.listWorkspaceDirectory.mockResolvedValue(["README.md"]);
+      const { result, onAssistantUpdate } = replay(text);
+      const { content, toolCalls } = await result;
+      expect(bridgeMocks.listWorkspaceDirectory).toHaveBeenCalledExactlyOnceWith(".");
+      expect(content).toBe("Verified.");
+      expect(toolCalls).toHaveLength(1);
+      const { id } = toolCalls[0];
+      expect(bridgeMocks.streamChatCompletion.mock.calls[1][0].messages.slice(-2)).toEqual([
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id,
+              type: "function",
+              function: { name: "list_dir", arguments: '{"relative_path":"."}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: id, content: "README.md" },
+      ]);
+      expect(onAssistantUpdate.mock.calls.every(([content]) => !content.includes("<"))).toBe(true);
+    },
+  );
+
+  const native = [
+    {
+      index: 0,
+      id: "native",
+      function: { name: "list_dir", arguments: '{"relative_path":"native"}' },
+    },
+  ];
+
+  it("prefers the native call when MLX emits both forms", async () => {
+    bridgeMocks.listWorkspaceDirectory.mockResolvedValue(["README.md"]);
+    const turn = await replay(listCall, { native, reason: "tool_calls" }).result;
+    expect(bridgeMocks.listWorkspaceDirectory).toHaveBeenCalledExactlyOnceWith("native");
+    expect(turn.content).toBe("Verified.");
+    expect(turn.toolCalls.map(({ id }) => id)).toEqual(["native"]);
+  });
+
+  it.each([
+    `Example:\n${listCall}`,
+    `${listCall}\nThat's the syntax.`,
+    `\`\`\`xml\n${listCall}\n\`\`\``,
+    listCall.replace("</tool_call>", ""),
+    `${listCall}\n${listCall}`,
+    listCall.replace("list_dir", "unadvertised"),
+    listCall.replace("list_dir", "run_command").replace("relative_path", "command"),
+    listCall.replace("relative_path", "constructor"),
+    listCall.replace("</function>", "<parameter=relative_path>src</parameter></function>"),
+    listCall
+      .replace("list_dir", "read_file")
+      .replace("relative_path", "start_line")
+      .replace(".", "1"),
+    listCall.replace("list_dir", "get_dev_server_logs").replace("relative_path", "max_lines"),
+  ])("leaves non-call or unsafe text untouched: %s", async (text) => {
+    const turn = await replay(text).result;
+    expect(turn).toEqual({ content: text, toolCalls: [] });
+    expect(bridgeMocks.streamChatCompletion).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { reason: "length" },
+    { reason: null },
+    { cancelled: true },
+    { backend: "ollama" as const },
+  ])("does not recover text for %j", async (options) => {
+    expect((await replay(listCall, options).result).toolCalls).toEqual([]);
+    expect(bridgeMocks.listWorkspaceDirectory).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch on a transport error after a stop chunk", async () => {
+    await expect(replay(listCall, { error: "interrupted" }).result).rejects.toThrow("interrupted");
+    expect(bridgeMocks.listWorkspaceDirectory).not.toHaveBeenCalled();
+  });
+
+  it.each(["length", null])("does not dispatch partial MLX native calls on %s", async (reason) => {
+    const turn = await replay(listCall, { native, reason }).result;
+    expect(turn.toolCalls).toEqual([]);
+    expect(bridgeMocks.listWorkspaceDirectory).not.toHaveBeenCalled();
   });
 
   it("includes existing checkpoint messages and volatile working context without auto-compacting below threshold", async () => {

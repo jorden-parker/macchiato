@@ -436,6 +436,43 @@ interface AccumulatedToolCall {
   argumentsText: string;
 }
 
+// MLX may stream Qwen's tool syntax as ordinary text, sometimes dropping the
+// opening <tool_call>. Accept one complete read-only call, never embedded markup.
+function parseMlxTextTool(content: string): AccumulatedToolCall | null {
+  const match =
+    /^(?:<tool_call>\s*)?<function=(\w+)>([\s\S]*?)<\/function>\s*<\/tool_call>\s*$/.exec(content);
+  if (!match) return null;
+  const [, name, body] = match;
+  const tool = AGENT_TOOL_DEFINITIONS.find((entry) => entry.function.name === name);
+  if (!tool || !READ_ONLY_TOOL_NAMES.has(name)) return null;
+
+  const { properties, required } = tool.function.parameters;
+  const args = new Map<string, string | number | boolean>();
+  const parameter = /<parameter=(\w+)>([^<>`]+)<\/parameter>\s*/y;
+  const params = body.trim();
+  while (parameter.lastIndex < params.length) {
+    const field = parameter.exec(params);
+    if (!field) return null;
+    const [, key, raw] = field;
+    const value = raw.trim();
+    if (!value || args.has(key) || !Object.hasOwn(properties, key)) return null;
+    const schema = properties[key as keyof typeof properties];
+    if (
+      schema?.type === "integer" &&
+      /^-?\d+$/.test(value) &&
+      Number.isSafeInteger(Number(value))
+    ) {
+      args.set(key, Number(value));
+    } else if (schema?.type === "boolean" && /^(true|false)$/.test(value)) {
+      args.set(key, value === "true");
+    } else if (schema?.type === "string") {
+      args.set(key, value);
+    } else return null;
+  }
+  if (required?.some((key) => !args.has(key))) return null;
+  return { id: crypto.randomUUID(), name, argumentsText: JSON.stringify(Object.fromEntries(args)) };
+}
+
 export interface AgentTurnCallbacks {
   onAssistantUpdate: (content: string, toolCalls: ToolCallRecord[]) => void;
   onMoodChange: (mood: MascotMood) => void;
@@ -740,6 +777,9 @@ async function executeSingleStreamRound(params: {
   onStreamIdAssigned(requestId);
 
   let roundContent = "";
+  const isMlxQwen = runtimeConfig.backend === "mlx" && /qwen/i.test(runtimeConfig.model);
+  let holdText = isMlxQwen;
+  let finishReason: string | null = null;
   const toolCallByIndex = new Map<number, AccumulatedToolCall>();
 
   return new Promise((resolve) => {
@@ -755,12 +795,26 @@ async function executeSingleStreamRound(params: {
       unlistenChunk?.();
       unlistenFinish?.();
       onStreamIdAssigned(null);
+      // The native bridge also emits a finished event on EOF without a finish reason.
+      const complete = finishReason === "stop" || finishReason === "tool_calls";
       const orderedTools = Array.from(toolCallByIndex.entries())
         .sort(([left], [right]) => left - right)
         .map(([, value]) => value);
+      if (holdText && roundContent) {
+        const recovered =
+          !cancelled && !error && complete && (finishReason === "stop" || orderedTools.length > 0)
+            ? parseMlxTextTool(roundContent)
+            : null;
+        if (recovered) {
+          if (orderedTools.length === 0) orderedTools.push(recovered);
+          roundContent = "";
+        } else {
+          onContentDelta(roundContent);
+        }
+      }
       resolve({
         roundContent,
-        toolCalls: orderedTools,
+        toolCalls: isMlxQwen && !complete ? [] : orderedTools,
         cancelled,
         error,
       });
@@ -771,12 +825,29 @@ async function executeSingleStreamRound(params: {
         if (payload.requestId !== requestId) {
           return;
         }
+        if (
+          payload.finishReason ||
+          payload.contentDelta ||
+          payload.toolCallDeltas?.length ||
+          payload.reasoningDelta
+        ) {
+          finishReason = payload.finishReason;
+        }
         if (payload.reasoningDelta) {
           onReasoningDelta?.(payload.reasoningDelta);
         }
         if (payload.contentDelta) {
           roundContent += payload.contentDelta;
-          onContentDelta(payload.contentDelta);
+          if (!holdText) {
+            onContentDelta(payload.contentDelta);
+          } else if (
+            !["<tool_call>", "<function="].some(
+              (tag) => tag.startsWith(roundContent) || roundContent.startsWith(tag),
+            )
+          ) {
+            holdText = false;
+            onContentDelta(roundContent);
+          }
         }
         if (payload.toolCallDeltas) {
           for (const delta of payload.toolCallDeltas) {
