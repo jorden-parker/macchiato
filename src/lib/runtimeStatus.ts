@@ -7,11 +7,15 @@ import type {
 
 export type RuntimeDisplayPhase =
   | "ready"
+  | "connected"
+  | "preparing"
   | "downloading"
   | "starting"
   | "model_missing"
   | "error"
   | "disconnected";
+
+export type MlxPreparation = { phase: "preparing" | "ready" } | { phase: "failed"; error: string };
 
 export interface RuntimeDisplayState {
   phase: RuntimeDisplayPhase;
@@ -22,6 +26,7 @@ export interface RuntimeDisplayState {
   latestLogLine: string | null;
   canQuickStart: boolean;
   canQuickPull: boolean;
+  canRetryPreparation?: boolean;
   showBanner: boolean;
 }
 
@@ -34,7 +39,7 @@ const ANSI_SINGLE_PATTERN = new RegExp(`${ESC}(?:[()][AB012]|[@-Z\\\\-_])`, "g")
 
 const LOG_PREFIX_PATTERN = /^\[(?:stdout|stderr|system)\]\s*/i;
 const DOWNLOAD_ACTIVITY_PATTERN =
-  /pulling|downloading|fetching|verifying sha256|writing manifest|download/i;
+  /pulling|downloading|fetching|reconstruct|verifying sha256|writing manifest|download/i;
 const SERVER_READY_PATTERN = /starting httpd|listening on|uvicorn running|serving on/i;
 const PERCENT_PATTERN = /(\d{1,3})%/;
 const MAX_LOG_LINE_LENGTH = 160;
@@ -54,6 +59,11 @@ function cleanLogLine(rawLine: string): string {
     .map((segment) => segment.replace(LOG_PREFIX_PATTERN, "").trim())
     .filter((segment) => segment.length > 0);
   return segments.length > 0 ? segments[segments.length - 1] : "";
+}
+
+export function mlxProgressLog(rawLine: string): string | null {
+  const line = cleanLogLine(rawLine);
+  return DOWNLOAD_ACTIVITY_PATTERN.test(line) || /\.safetensors.*\d%/i.test(line) ? line : null;
 }
 
 function truncateLogLine(line: string): string {
@@ -156,6 +166,7 @@ export function extractProgressFromLogs(logs: string[]): {
 }
 
 export function deriveRuntimeDisplayState(params: {
+  mlxPreparation?: MlxPreparation | null;
   runtimeConfig: RuntimeConfig;
   runtimeHealth: RuntimeHealthReport | null;
   managedRuntime: ManagedRuntimeStatus | null;
@@ -224,6 +235,38 @@ export function deriveRuntimeDisplayState(params: {
   }
 
   if (runtimeHealth?.connected) {
+    const preparation = params.mlxPreparation;
+    if (runtimeConfig.backend === "mlx" && preparation?.phase !== "ready") {
+      const progressLine = runtimeLogs.slice(-12).map(mlxProgressLog).reverse().find(Boolean);
+      const modelProgress = progressLine ? extractProgressFromLogs([progressLine]) : null;
+      const failed = preparation?.phase === "failed";
+      const preparing = preparation?.phase === "preparing";
+      return {
+        phase: failed ? "error" : preparing ? "preparing" : "connected",
+        shortLabel: failed
+          ? "Preparation failed"
+          : preparing
+            ? "Preparing model"
+            : "Server connected",
+        headline: failed
+          ? `Could not prepare ${runtimeConfig.model}`
+          : preparing
+            ? `Preparing ${runtimeConfig.model} for chat…`
+            : "MLX server connected",
+        detail: failed
+          ? preparation.error
+          : preparing
+            ? modelProgress?.latestLogLine ||
+              "Loading the model and checking inference. The first run may download weights."
+            : "Choose Connect & prepare model in Settings to enable chat.",
+        latestLogLine,
+        progressPercent: preparing ? (modelProgress?.progressPercent ?? null) : null,
+        canQuickStart: false,
+        canQuickPull: false,
+        canRetryPreparation: failed,
+        showBanner: true,
+      };
+    }
     if (
       runtimeConfig.backend === "ollama" &&
       !isModelAvailableInRuntime(runtimeConfig.model, runtimeHealth.models, "ollama")

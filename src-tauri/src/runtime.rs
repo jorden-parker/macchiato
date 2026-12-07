@@ -1240,6 +1240,7 @@ pub fn shutdown_managed_runtime_on_exit(state: &AppState) {
 }
 
 async fn stop_existing_runtime(state: &AppState) -> Result<(), String> {
+    state.mlx_prepare_stop.send_replace(());
     ACTIVE_RUNTIME_GEN.store(0, Ordering::SeqCst);
 
     let sender = {

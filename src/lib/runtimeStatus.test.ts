@@ -156,6 +156,35 @@ describe("extractProgressFromLogs", () => {
 });
 
 describe("deriveRuntimeDisplayState", () => {
+  it("never treats MLX model discovery as proof of inference readiness", () => {
+    const params = {
+      runtimeConfig: makeConfig({ backend: "mlx" }),
+      runtimeHealth: makeHealth({ connected: true, models: ["qwen3-coder:30b"] }),
+      managedRuntime: null,
+      runtimeLogs: ["[stderr] Reconstructing file: 41%", "[stdout] GET /v1/models 200"],
+      isCheckingHealth: false,
+      isStartingRuntime: false,
+      isPullingModel: false,
+      runtimeActionError: null,
+    };
+    expect(deriveRuntimeDisplayState(params).phase).toBe("connected");
+    expect(
+      deriveRuntimeDisplayState({ ...params, mlxPreparation: { phase: "preparing" } }),
+    ).toMatchObject({
+      phase: "preparing",
+      progressPercent: 41,
+      detail: "Reconstructing file: 41%",
+    });
+    expect(
+      deriveRuntimeDisplayState({
+        ...params,
+        mlxPreparation: { phase: "failed", error: "disk full" },
+      }),
+    ).toMatchObject({ phase: "error", canRetryPreparation: true, detail: "disk full" });
+    expect(deriveRuntimeDisplayState({ ...params, mlxPreparation: { phase: "ready" } }).phase).toBe(
+      "ready",
+    );
+  });
   it("returns downloading phase when pulling a model via Ollama", () => {
     const state = deriveRuntimeDisplayState({
       runtimeConfig: makeConfig({ model: "qwen3-coder:30b" }),

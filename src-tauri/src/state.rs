@@ -52,6 +52,7 @@ pub struct AppState {
     pub server_logs: Mutex<HashMap<String, VecDeque<String>>>,
     pub managed_runtime: Mutex<Option<ManagedRuntimeProcess>>,
     pub runtime_logs: Mutex<VecDeque<String>>,
+    pub mlx_prepare_stop: tokio::sync::watch::Sender<()>,
     pub http_client: reqwest::Client,
 }
 
@@ -59,9 +60,20 @@ impl Default for AppState {
     fn default() -> Self {
         let http_client = reqwest::Client::builder()
             .no_proxy()
+            // A validated loopback request must not escape via a redirect.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let local = |url: &url::Url| {
+                    crate::security::validate_local_runtime_url(url.as_str()).is_ok()
+                };
+                if attempt.previous().first().is_some_and(local) && !local(attempt.url()) {
+                    attempt.stop()
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }))
             .pool_max_idle_per_host(8)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("could not initialize the HTTP client");
 
         Self {
             workspace_root: Mutex::new(None),
@@ -71,6 +83,7 @@ impl Default for AppState {
             server_logs: Mutex::new(HashMap::new()),
             managed_runtime: Mutex::new(None),
             runtime_logs: Mutex::new(VecDeque::new()),
+            mlx_prepare_stop: tokio::sync::watch::channel(()).0,
             http_client,
         }
     }

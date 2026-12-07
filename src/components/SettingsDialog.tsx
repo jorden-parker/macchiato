@@ -49,7 +49,8 @@ interface SettingsDialogProps {
   runtimeActionError?: string | null;
   memories: MemorySnapshot | null;
   hasWorkspace: boolean;
-  onChangeConfig: (next: RuntimeConfig) => void;
+  onRetryPreparation: () => void;
+  onChangeConfig: (next: RuntimeConfig, confirmMlx?: boolean) => void;
   onRefreshHealth: (baseUrl?: string) => void;
   onStartLocalRuntime?: () => void | Promise<void>;
   onStopLocalRuntime?: () => void | Promise<void>;
@@ -94,6 +95,7 @@ export function SettingsDialog({
   runtimeActionError = null,
   memories,
   hasWorkspace,
+  onRetryPreparation,
   onChangeConfig,
   onRefreshHealth,
   onStartLocalRuntime,
@@ -231,7 +233,7 @@ export function SettingsDialog({
                     type="button"
                     onClick={() => {
                       const next = createRuntimeConfigFromProfile(profile.id);
-                      onChangeConfig(next);
+                      onChangeConfig(next, true);
                       onRefreshHealth(next.baseUrl);
                     }}
                     className={`rounded-xl border p-3 text-left transition ${
@@ -260,11 +262,19 @@ export function SettingsDialog({
                   </label>
                   <button
                     type="button"
+                    disabled={
+                      runtimeConfig.backend === "mlx" &&
+                      (runtimeDisplayState?.phase === "preparing" ||
+                        !runtimeConfig.model.trim() ||
+                        !runtimeConfig.baseUrl.trim())
+                    }
                     onClick={() => onRefreshHealth(runtimeConfig.baseUrl)}
-                    className="flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200"
+                    className="flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3 w-3 ${isCheckingHealth ? "animate-spin" : ""}`} />
-                    Test Connection
+                    {runtimeConfig.backend === "mlx" && !runtimeDisplayState?.canRetryPreparation
+                      ? "Connect & prepare model"
+                      : "Test Connection"}
                   </button>
                 </div>
                 <input
@@ -308,11 +318,17 @@ export function SettingsDialog({
             {runtimeHealth && (
               <div
                 className={`text-[11px] ${
-                  runtimeHealth.connected ? "text-emerald-300" : "text-rose-300"
+                  !runtimeHealth.connected || runtimeDisplayState?.canRetryPreparation
+                    ? "text-rose-300"
+                    : runtimeConfig.backend === "mlx" && runtimeDisplayState?.phase !== "ready"
+                      ? "text-amber-300"
+                      : "text-emerald-300"
                 }`}
               >
                 {runtimeHealth.connected
-                  ? `Connected — ${runtimeHealth.models.length} local model(s) ready`
+                  ? runtimeConfig.backend === "mlx"
+                    ? `MLX server connected — ${runtimeDisplayState?.shortLabel ?? "model not prepared"}`
+                    : `Connected — ${runtimeHealth.models.length} local model(s) ready`
                   : (runtimeHealth.error ?? "Not connected")}
               </div>
             )}
@@ -336,14 +352,17 @@ export function SettingsDialog({
                 />
                 {runtimeHealth && runtimeHealth.models.length > 0 && (
                   <select
-                    aria-label="Installed local models"
+                    aria-label="Models reported by server"
                     value={runtimeConfig.model}
-                    onChange={(event) =>
-                      onChangeConfig({ ...runtimeConfig, model: event.target.value })
-                    }
+                    onChange={(event) => {
+                      onChangeConfig({ ...runtimeConfig, model: event.target.value }, true);
+                      if (runtimeConfig.backend === "mlx") onRefreshHealth(runtimeConfig.baseUrl);
+                    }}
                     className="max-w-44 rounded-lg border border-amber-100/15 bg-[#100d0b] px-2 py-2 text-xs text-amber-100 outline-none"
                   >
-                    <option value={runtimeConfig.model}>Installed...</option>
+                    <option value={runtimeConfig.model}>
+                      {runtimeConfig.backend === "mlx" ? "Reported models…" : "Installed..."}
+                    </option>
                     {runtimeHealth.models.map((modelId) => (
                       <option key={modelId} value={modelId}>
                         {modelId}
@@ -604,7 +623,12 @@ export function SettingsDialog({
                 ) : (
                   <button
                     type="button"
-                    disabled={runtimeConfig.backend === "openai_compatible" || isStartingRuntime}
+                    disabled={
+                      runtimeConfig.backend === "openai_compatible" ||
+                      isStartingRuntime ||
+                      (runtimeConfig.backend === "mlx" &&
+                        (runtimeHealth?.connected || !runtimeConfig.model.trim()))
+                    }
                     onClick={() => void onStartLocalRuntime?.()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-[#16110d] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -643,6 +667,14 @@ export function SettingsDialog({
             {runtimeActionMessage && (
               <div className="text-[11px] text-emerald-300">{runtimeActionMessage}</div>
             )}
+            {runtimeDisplayState?.canRetryPreparation && (
+              <div className="text-xs text-rose-300">
+                {runtimeDisplayState.detail}{" "}
+                <button type="button" className="underline" onClick={onRetryPreparation}>
+                  Retry preparation
+                </button>
+              </div>
+            )}
             {displayRuntimeError && (
               <div className="whitespace-pre-wrap text-[11px] text-rose-300">
                 {displayRuntimeError}
@@ -651,6 +683,7 @@ export function SettingsDialog({
 
             {runtimeDisplayState &&
               (runtimeDisplayState.phase === "downloading" ||
+                runtimeDisplayState.phase === "preparing" ||
                 runtimeDisplayState.phase === "starting" ||
                 runtimeDisplayState.phase === "model_missing") && (
                 <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2">

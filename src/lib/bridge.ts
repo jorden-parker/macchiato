@@ -224,6 +224,10 @@ export function pullOllamaModel(model: string): Promise<string> {
   return invoke<string>("pull_ollama_model", { model });
 }
 
+export function prepareMlxModel(baseUrl: string, model: string): Promise<void> {
+  return invoke<void>("prepare_mlx_model", { baseUrl, model });
+}
+
 export function warmLocalModel(params: {
   baseUrl: string;
   backend?: RuntimeBackend;

@@ -26,6 +26,7 @@ import {
   listenToRuntimeStatus,
   loadWorkspaceSession,
   pickWorkspaceFolder,
+  prepareMlxModel,
   pullOllamaModel,
   readWorkspaceFile,
   restoreEditSnapshot,
@@ -43,13 +44,18 @@ import {
   computeContextUsageMetrics,
   deriveSessionTitle,
 } from "./lib/context";
+import { MlxModelProbe } from "./lib/mlxPreparation";
 import { composeSystemPrompt } from "./lib/playbooks";
 import {
   createRuntimeConfigFromProfile,
   extractPortFromBaseUrl,
   normalizeRuntimeConfig,
 } from "./lib/profiles";
-import { deriveRuntimeDisplayState } from "./lib/runtimeStatus";
+import {
+  deriveRuntimeDisplayState,
+  mlxProgressLog,
+  type MlxPreparation,
+} from "./lib/runtimeStatus";
 import type {
   ApprovalMode,
   ChatTurn,
@@ -75,18 +81,28 @@ import type {
 
 const STORAGE_KEY_CONFIG = "macchiato.runtimeConfig.v1";
 
-function loadInitialRuntimeConfig(): RuntimeConfig {
+type SelectedConfig = RuntimeConfig & { mlxTargetConfirmed?: boolean };
+
+function loadInitialRuntimeConfig(): SelectedConfig {
   try {
     const saved = localStorage.getItem(STORAGE_KEY_CONFIG);
     if (saved) {
-      return normalizeRuntimeConfig(JSON.parse(saved) as Partial<RuntimeConfig>);
+      const raw = JSON.parse(saved) as Partial<SelectedConfig>;
+      const config = normalizeRuntimeConfig(raw);
+      if (config.backend !== "mlx") return config;
+      return {
+        ...config,
+        mlxTargetConfirmed: Boolean(
+          raw.model?.trim() && raw.baseUrl?.trim() && raw.mlxTargetConfirmed !== false,
+        ),
+      };
     }
   } catch {}
   return createRuntimeConfigFromProfile("m4-pro-48gb");
 }
 
 export function App() {
-  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>(loadInitialRuntimeConfig);
+  const [runtimeConfig, setRuntimeConfig] = useState<SelectedConfig>(loadInitialRuntimeConfig);
   const [runtimeHealth, setRuntimeHealth] = useState<RuntimeHealthReport | null>(null);
   const [isCheckingHealth, setIsCheckingHealth] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -127,6 +143,7 @@ export function App() {
 
   const [installedRuntimes, setInstalledRuntimes] = useState<InstalledRuntimesReport | null>(null);
   const [managedRuntime, setManagedRuntime] = useState<ManagedRuntimeStatus | null>(null);
+  const managedRef = useRef<ManagedRuntimeStatus | null>(null);
   const [runtimeLogs, setRuntimeLogs] = useState<string[]>([]);
   const [isStartingRuntime, setIsStartingRuntime] = useState(false);
   const [isPullingModel, setIsPullingModel] = useState(false);
@@ -134,6 +151,52 @@ export function App() {
   const [runtimeActionError, setRuntimeActionError] = useState<string | null>(null);
   const runtimeTimersRef = useRef<number[]>([]);
   const warmedModelKeyRef = useRef<string | null>(null);
+
+  const targetRef = useRef(runtimeConfig);
+  const healthVersion = useRef(0);
+  const healthInFlight = useRef(false);
+  const launcherBusy = useRef(false);
+  const [mlxPreparation, setMlxPreparation] = useState<MlxPreparation | null>(null);
+  const [mlxProgressLine, setMlxProgressLine] = useState<string | null>(null);
+  const [mlxProbe] = useState(
+    () =>
+      new MlxModelProbe(prepareMlxModel, (state) => {
+        setMlxProgressLine(null);
+        setMlxPreparation(state);
+      }),
+  );
+
+  const invalidateConnection = useCallback(
+    (keepHealth = false) => {
+      healthVersion.current++;
+      healthInFlight.current = false;
+      mlxProbe.reset();
+      if (!keepHealth) setRuntimeHealth(null);
+      setIsCheckingHealth(false);
+    },
+    [mlxProbe],
+  );
+
+  const changeConfig = useCallback(
+    (next: RuntimeConfig, confirmMlx = false) => {
+      const prev = targetRef.current;
+      const changed =
+        prev.backend !== next.backend || prev.model !== next.model || prev.baseUrl !== next.baseUrl;
+      const selected: SelectedConfig = {
+        ...next,
+        mlxTargetConfirmed:
+          next.backend === "mlx"
+            ? confirmMlx || (!changed && prev.mlxTargetConfirmed === true)
+            : undefined,
+      };
+      targetRef.current = selected;
+      if (changed && (prev.backend === "mlx" || next.backend === "mlx")) {
+        invalidateConnection(prev.backend === next.backend && prev.baseUrl === next.baseUrl);
+      }
+      setRuntimeConfig(selected);
+    },
+    [invalidateConnection],
+  );
 
   const appendActivityLog = useCallback((line: string) => {
     setRuntimeLogs((previous) => [...previous.slice(-159), `[agent] ${line}`]);
@@ -143,28 +206,55 @@ export function App() {
     setRuntimeLogs([]);
   }, []);
 
-  const refreshRuntimeHealth = useCallback(async (targetUrl: string, silent = false) => {
-    if (!isTauriEnvironment()) {
-      setRuntimeHealth({
-        connected: false,
-        baseUrl: targetUrl,
-        models: [],
-        error: "Launch via pnpm tauri:dev for local Ollama/MLX runtime bridge",
-      });
-      return;
-    }
-    if (!silent) {
-      setIsCheckingHealth(true);
-    }
-    try {
-      const report = await checkLocalRuntime(targetUrl);
-      setRuntimeHealth(report);
-    } finally {
-      if (!silent) {
-        setIsCheckingHealth(false);
+  const refreshRuntimeHealth = useCallback(
+    async (targetUrl: string, silent = false) => {
+      const target = targetRef.current;
+      if (
+        targetUrl !== target.baseUrl ||
+        launcherBusy.current ||
+        (silent && (healthInFlight.current || mlxProbe.state?.phase === "preparing"))
+      )
+        return;
+      const version = ++healthVersion.current;
+      if (!isTauriEnvironment()) {
+        setRuntimeHealth({
+          connected: false,
+          baseUrl: targetUrl,
+          models: [],
+          error: "Launch via pnpm tauri:dev for local Ollama/MLX runtime bridge",
+        });
+        return;
       }
-    }
-  }, []);
+      if (!silent) {
+        setIsCheckingHealth(true);
+      }
+      healthInFlight.current = true;
+      try {
+        const report = await checkLocalRuntime(targetUrl);
+        if (version !== healthVersion.current) return;
+        setRuntimeHealth(report);
+        if (!report.connected) mlxProbe.reset();
+        else if (target.backend === "mlx" && target.mlxTargetConfirmed && target.model.trim()) {
+          void mlxProbe.ensure(target.baseUrl, target.model);
+        }
+      } catch (error) {
+        if (version !== healthVersion.current) return;
+        mlxProbe.reset();
+        setRuntimeHealth({
+          connected: false,
+          baseUrl: targetUrl,
+          models: [],
+          error: String(error),
+        });
+      } finally {
+        if (version === healthVersion.current) {
+          healthInFlight.current = false;
+          setIsCheckingHealth(false);
+        }
+      }
+    },
+    [mlxProbe],
+  );
 
   useEffect(() => {
     try {
@@ -314,9 +404,11 @@ export function App() {
       })
       .catch(() => {});
 
+    let receivedStatus = false;
     getLocalRuntimeStatus()
       .then((snap) => {
-        if (!cancelled) {
+        if (!cancelled && !receivedStatus) {
+          managedRef.current = snap.status;
           setManagedRuntime(snap.status);
           setRuntimeLogs(snap.logs);
         }
@@ -325,6 +417,14 @@ export function App() {
 
     Promise.all([
       listenToRuntimeLogs((payload) => {
+        if (cancelled) return;
+        if (
+          mlxProbe.state?.phase === "preparing" &&
+          (!managedRef.current?.backend || managedRef.current.backend === "mlx")
+        ) {
+          const progress = mlxProgressLog(payload.line);
+          if (progress) setMlxProgressLine(progress);
+        }
         const entry = `[${payload.stream}] ${payload.line}`;
         const prefix = `[${payload.stream}] `;
         setRuntimeLogs((previous) => {
@@ -339,6 +439,16 @@ export function App() {
         });
       }),
       listenToRuntimeStatus((payload) => {
+        if (cancelled) return;
+        receivedStatus = true;
+        const prev = managedRef.current;
+        if (
+          targetRef.current.backend === "mlx" &&
+          ((prev?.running && prev.backend === "mlx" && !payload.running) ||
+            (payload.running && payload.backend === "mlx" && !prev?.running))
+        )
+          invalidateConnection();
+        managedRef.current = payload;
         setManagedRuntime(payload);
       }),
     ])
@@ -361,8 +471,10 @@ export function App() {
         window.clearTimeout(timerId);
       }
       runtimeTimersRef.current = [];
+      healthVersion.current++;
+      mlxProbe.reset();
     };
-  }, []);
+  }, [invalidateConnection, mlxProbe]);
 
   const refreshWorkspace = useCallback(async () => {
     if (!isTauriEnvironment()) {
@@ -445,9 +557,31 @@ export function App() {
     [],
   );
 
+  const modelAllowsInference = () => {
+    const current = targetRef.current;
+    if (current.backend !== "mlx" && runtimeConfig.backend !== "mlx") return true;
+    return (
+      current.backend === runtimeConfig.backend &&
+      current.baseUrl === runtimeConfig.baseUrl &&
+      current.model === runtimeConfig.model &&
+      mlxProbe.state?.phase === "ready"
+    );
+  };
+
+  const retryMlxPreparation = () => {
+    const current = targetRef.current;
+    if (
+      current.backend === "mlx" &&
+      current.mlxTargetConfirmed &&
+      mlxProbe.state?.phase === "failed"
+    ) {
+      void mlxProbe.ensure(current.baseUrl, current.model, true);
+    }
+  };
+
   const handleSendMessage = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || isStreaming) {
+    if (!trimmed || isStreaming || !modelAllowsInference()) {
       return;
     }
 
@@ -623,7 +757,7 @@ export function App() {
   };
 
   const handleManualCompact = async () => {
-    if (isStreaming || isCompacting) {
+    if (isStreaming || isCompacting || !modelAllowsInference()) {
       return;
     }
     setIsCompacting(true);
@@ -716,6 +850,12 @@ export function App() {
       return;
     }
 
+    if (runtimeConfig.backend === "mlx") {
+      if (!runtimeConfig.model.trim()) return;
+      changeConfig(runtimeConfig, true);
+      invalidateConnection();
+    }
+    launcherBusy.current = true;
     setIsStartingRuntime(true);
     setRuntimeLogs([]);
     try {
@@ -727,20 +867,28 @@ export function App() {
         contextWindow: runtimeConfig.contextWindow,
         modelPath: runtimeConfig.llamaModelPath,
       });
+      managedRef.current = status;
       setManagedRuntime(status);
       setRuntimeActionMessage("Local runtime started. Waiting for health check...");
       for (const delay of [900, 2500, 5000]) {
         const timerId = window.setTimeout(() => {
-          void refreshRuntimeHealth(targetBaseUrl);
+          void refreshRuntimeHealth(targetBaseUrl, runtimeConfig.backend === "mlx");
         }, delay);
         runtimeTimersRef.current.push(timerId);
       }
     } catch (err) {
       setRuntimeActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      launcherBusy.current = false;
       setIsStartingRuntime(false);
     }
-  }, [clearScheduledRuntimeTimers, refreshRuntimeHealth, runtimeConfig]);
+  }, [
+    changeConfig,
+    invalidateConnection,
+    clearScheduledRuntimeTimers,
+    refreshRuntimeHealth,
+    runtimeConfig,
+  ]);
 
   const handleStopLocalRuntime = useCallback(async () => {
     setRuntimeActionMessage(null);
@@ -752,8 +900,11 @@ export function App() {
       return;
     }
 
+    if (targetRef.current.backend === "mlx") invalidateConnection();
+    launcherBusy.current = true;
     try {
       const status = await stopLocalRuntime();
+      managedRef.current = status;
       setManagedRuntime(status);
       setRuntimeActionMessage("Local runtime stopped.");
       const targetBaseUrl = runtimeConfig.baseUrl;
@@ -763,8 +914,15 @@ export function App() {
       runtimeTimersRef.current.push(timerId);
     } catch (err) {
       setRuntimeActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      launcherBusy.current = false;
     }
-  }, [clearScheduledRuntimeTimers, refreshRuntimeHealth, runtimeConfig.baseUrl]);
+  }, [
+    invalidateConnection,
+    clearScheduledRuntimeTimers,
+    refreshRuntimeHealth,
+    runtimeConfig.baseUrl,
+  ]);
 
   const handlePullOllamaModel = useCallback(async () => {
     setRuntimeActionMessage(null);
@@ -827,9 +985,15 @@ export function App() {
     };
   }, []);
 
+  const healthPollMs = runtimeConfig.backend === "mlx" && runtimeHealth?.connected ? 15000 : 2500;
   const shouldPollRuntimeHealth =
     isTauriEnvironment() &&
-    ((Boolean(managedRuntime?.running) && !runtimeHealth?.connected) ||
+    ((runtimeConfig.backend === "mlx" &&
+      runtimeConfig.mlxTargetConfirmed &&
+      !isStreaming &&
+      !isCompacting &&
+      mlxPreparation?.phase !== "preparing") ||
+      (Boolean(managedRuntime?.running) && !runtimeHealth?.connected) ||
       isPullingModel ||
       isStartingRuntime);
 
@@ -840,12 +1004,12 @@ export function App() {
 
     const intervalId = window.setInterval(() => {
       void refreshRuntimeHealth(runtimeConfig.baseUrl, true);
-    }, 2500);
+    }, healthPollMs);
 
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [shouldPollRuntimeHealth, refreshRuntimeHealth, runtimeConfig.baseUrl]);
+  }, [shouldPollRuntimeHealth, refreshRuntimeHealth, runtimeConfig.baseUrl, healthPollMs]);
 
   const runtimeDisplayState = useMemo(
     () =>
@@ -853,11 +1017,17 @@ export function App() {
         runtimeConfig,
         runtimeHealth,
         managedRuntime,
-        runtimeLogs,
+        runtimeLogs:
+          mlxPreparation?.phase === "preparing"
+            ? mlxProgressLine
+              ? [mlxProgressLine]
+              : []
+            : runtimeLogs,
         isCheckingHealth,
         isStartingRuntime,
         isPullingModel,
         runtimeActionError,
+        mlxPreparation,
       }),
     [
       runtimeConfig,
@@ -868,6 +1038,8 @@ export function App() {
       isStartingRuntime,
       isPullingModel,
       runtimeActionError,
+      mlxPreparation,
+      mlxProgressLine,
     ],
   );
 
@@ -989,6 +1161,7 @@ export function App() {
           }
           onOpenSettings={() => setIsSettingsOpen(true)}
           onStartLocalRuntime={handleStartLocalRuntime}
+          onRetryPreparation={retryMlxPreparation}
           onPullOllamaModel={handlePullOllamaModel}
           onClearRuntimeLogs={handleClearRuntimeLogs}
           onSendMessage={(text) => void handleSendMessage(text)}
@@ -1030,9 +1203,13 @@ export function App() {
         runtimeActionError={runtimeActionError}
         memories={memories}
         hasWorkspace={Boolean(stack)}
-        onChangeConfig={setRuntimeConfig}
-        onRefreshHealth={(url) => void refreshRuntimeHealth(url ?? runtimeConfig.baseUrl)}
+        onChangeConfig={changeConfig}
+        onRefreshHealth={(url) => {
+          changeConfig(targetRef.current, true);
+          void refreshRuntimeHealth(url ?? targetRef.current.baseUrl);
+        }}
         onStartLocalRuntime={handleStartLocalRuntime}
+        onRetryPreparation={retryMlxPreparation}
         onStopLocalRuntime={handleStopLocalRuntime}
         onPullOllamaModel={handlePullOllamaModel}
         onSaveMemory={handleSaveMemory}

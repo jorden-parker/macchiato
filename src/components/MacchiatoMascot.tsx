@@ -3,6 +3,7 @@ import type { MascotMood } from "../types/studio";
 interface MacchiatoMascotProps {
   mood: MascotMood;
   size?: number;
+  statusLabel?: string;
 }
 
 const MOOD_LABELS: Record<MascotMood, string> = {
@@ -18,7 +19,11 @@ export function getMoodStatusLabel(mood: MascotMood): string {
   return MOOD_LABELS[mood];
 }
 
-export function MacchiatoMascot({ mood, size = 36 }: MacchiatoMascotProps) {
+export function MacchiatoMascot({
+  mood,
+  size = 36,
+  statusLabel = MOOD_LABELS[mood],
+}: MacchiatoMascotProps) {
   const isActive = mood === "brewing" || mood === "editing" || mood === "testing";
 
   return (
@@ -29,7 +34,7 @@ export function MacchiatoMascot({ mood, size = 36 }: MacchiatoMascotProps) {
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={isActive ? "macchiato-bob shrink-0" : "shrink-0"}
-      aria-label={`Macchiato mascot (${MOOD_LABELS[mood]})`}
+      aria-label={`Macchiato mascot (${statusLabel})`}
     >
       <path
         d="M22 15C22 11 25 11 25 7"

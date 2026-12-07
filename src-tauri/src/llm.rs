@@ -832,6 +832,85 @@ pub async fn complete_chat_once(
     Ok(content.to_string())
 }
 
+const MLX_PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn mlx_generated_output(body: &Value) -> bool {
+    if !body["error"].is_null() {
+        return false;
+    }
+    let Some(message) = body
+        .pointer("/choices/0/message")
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    ["content", "reasoning", "reasoning_content"]
+        .iter()
+        .any(|key| {
+            message
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        })
+        || body
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+}
+
+async fn probe_mlx(client: &reqwest::Client, base_url: &str, model: &str) -> Result<(), String> {
+    let base = validate_local_runtime_url(base_url)?;
+    if model.trim().is_empty() {
+        return Err("Select an MLX model to prepare.".into());
+    }
+    let payload = json!({"model": model, "messages": [{"role": "user", "content": "Say OK."}], "stream": false, "max_tokens": 1});
+    let response = client
+        .post(format!("{base}/chat/completions"))
+        .json(&payload)
+        .timeout(MLX_PREPARE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to prepare MLX model '{model}': {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "MLX model '{model}' preparation failed ({status}): {}",
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Invalid completion from MLX model '{model}': {e}"))?;
+    if mlx_generated_output(&body) {
+        Ok(())
+    } else {
+        Err(format!("MLX model '{model}' returned no generated tokens."))
+    }
+}
+
+#[tauri::command]
+pub async fn prepare_mlx_model(
+    base_url: String,
+    model: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    cancellable_mlx_probe(&state, &base_url, &model).await
+}
+
+async fn cancellable_mlx_probe(
+    state: &AppState,
+    base_url: &str,
+    model: &str,
+) -> Result<(), String> {
+    let mut stop = state.mlx_prepare_stop.subscribe();
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Err("MLX model preparation cancelled.".into()),
+        result = probe_mlx(&state.http_client, base_url, model) => result,
+    }
+}
+
 #[tauri::command]
 pub async fn warm_local_model(
     base_url: String,
@@ -1077,6 +1156,115 @@ fn cleanup_stream(state: &State<'_, AppState>, request_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_accepts_reasoning_or_token_accounting_but_not_empty_choices() {
+        for body in [
+            json!({"choices":[{"message":{"reasoning_content":"h"}}]}),
+            json!({"choices":[{"message":{"reasoning":"h"}}]}),
+            json!({"choices":[{"message":{"role":"assistant","content":""}}], "usage":{"completion_tokens":1}}),
+        ] {
+            assert!(mlx_generated_output(&body), "{body}");
+        }
+        for body in [
+            json!({"choices":[]}),
+            json!({"usage":{"completion_tokens":1}}),
+            json!({"choices":[{"message":{"content":""}}],"usage":{"prompt_tokens":1}}),
+            json!({"error":"load failed","choices":[{"message":{"content":"OK"}}]}),
+        ] {
+            assert!(!mlx_generated_output(&body), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mlx_probe_cancels_when_runtime_is_stopped() {
+        let state = AppState::default();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let stop = async {
+            let (_socket, _) = server.accept().await.unwrap();
+            state.mlx_prepare_stop.send_replace(());
+        };
+        let (result, _) = tokio::join!(cancellable_mlx_probe(&state, &url, "test/model"), stop);
+        assert!(result.unwrap_err().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn mlx_probe_does_not_follow_external_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let redirect = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            socket.read(&mut [0; 4096]).await.unwrap();
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://unreachable.invalid/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        };
+        let state = AppState::default();
+        let (result, _) = tokio::join!(probe_mlx(&state.http_client, &url, "test/model"), redirect);
+        assert!(result.unwrap_err().contains("307"));
+    }
+
+    #[tokio::test]
+    async fn mlx_does_not_resubmit_after_connection_drops() {
+        use tokio::io::AsyncReadExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://localhost:{}/v1",
+            server.local_addr().unwrap().port()
+        );
+        let drop_after_request = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+            drop(socket);
+            // Keep accepting so an erroneous fallback fails promptly instead of hanging.
+            let second =
+                tokio::time::timeout(std::time::Duration::from_millis(200), server.accept()).await;
+            assert!(second.is_err(), "POST was submitted twice");
+        };
+        let state = AppState::default();
+        let (result, _) = tokio::join!(
+            probe_mlx(&state.http_client, &url, "test/model"),
+            drop_after_request
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn mlx_preparation_probes_selected_model() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/", server.local_addr().unwrap());
+        let response = tokio::spawn(async move {
+            let (connection, _) = server.accept().await.unwrap();
+            let mut socket = BufReader::new(connection);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut size = None;
+            loop {
+                line.clear();
+                socket.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = Some(n.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; size.unwrap()];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], "test/selected");
+            assert_eq!(body["max_tokens"], 1);
+            assert_eq!(body["stream"], false);
+            assert_eq!(body["messages"][0]["role"], "user");
+            socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}").await.unwrap();
+        });
+        probe_mlx(&AppState::default().http_client, &url, "test/selected")
+            .await
+            .unwrap();
+        response.await.unwrap();
+    }
 
     #[tokio::test]
     async fn stalled_start_is_bounded_and_cancellable() {

@@ -64,6 +64,7 @@ interface ChatWorkspacePaneProps {
   onToggleApprovalMode: () => void;
   onOpenSettings: () => void;
   onStartLocalRuntime: () => void;
+  onRetryPreparation: () => void;
   onPullOllamaModel: () => void;
   onClearRuntimeLogs: () => void;
   onSendMessage: (text: string) => void;
@@ -77,6 +78,8 @@ interface ChatWorkspacePaneProps {
 }
 
 const PHASE_DOT_STYLES: Record<RuntimeDisplayPhase, string> = {
+  connected: "bg-amber-400",
+  preparing: "bg-amber-400 animate-pulse",
   ready: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]",
   downloading: "bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.7)]",
   starting: "bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.7)]",
@@ -86,6 +89,8 @@ const PHASE_DOT_STYLES: Record<RuntimeDisplayPhase, string> = {
 };
 
 const BANNER_TONE_STYLES: Record<RuntimeDisplayPhase, string> = {
+  connected: "border-amber-400/25 bg-amber-500/10",
+  preparing: "border-amber-400/25 bg-amber-500/10",
   ready: "border-emerald-400/25 bg-emerald-500/10",
   downloading: "border-amber-400/25 bg-amber-500/10",
   starting: "border-amber-400/25 bg-amber-500/10",
@@ -95,7 +100,7 @@ const BANNER_TONE_STYLES: Record<RuntimeDisplayPhase, string> = {
 };
 
 function RuntimePhaseIcon({ phase }: { phase: RuntimeDisplayPhase }) {
-  if (phase === "downloading" || phase === "starting") {
+  if (phase === "downloading" || phase === "starting" || phase === "preparing") {
     return <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />;
   }
   if (phase === "model_missing") {
@@ -310,6 +315,7 @@ export function ChatWorkspacePane({
   onToggleApprovalMode,
   onOpenSettings,
   onStartLocalRuntime,
+  onRetryPreparation,
   onPullOllamaModel,
   onClearRuntimeLogs,
   onSendMessage,
@@ -360,9 +366,11 @@ export function ChatWorkspacePane({
     }
   }, [isLogsDrawerOpen, runtimeLogs]);
 
+  const modelBlocked = runtimeConfig.backend === "mlx" && runtimeDisplayState.phase !== "ready";
+  const statusLabel = modelBlocked ? runtimeDisplayState.shortLabel : getMoodStatusLabel(mood);
   const handleSubmit = () => {
     const trimmed = draft.trim();
-    if (!trimmed || isStreaming || !hasWorkspace) {
+    if (!trimmed || isStreaming || !hasWorkspace || modelBlocked) {
       return;
     }
     setDraft("");
@@ -397,10 +405,10 @@ export function ChatWorkspacePane({
     <section className="flex h-full min-w-0 flex-1 flex-col bg-[#12100e]">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100/10 bg-[#161311] px-4 py-2.5">
         <div className="flex items-center gap-2.5">
-          <MacchiatoMascot mood={mood} size={34} />
+          <MacchiatoMascot mood={mood} statusLabel={statusLabel} size={34} />
           <div>
             <div className="text-xs font-semibold tracking-wide text-amber-50">Macchiato</div>
-            <div className="text-[11px] text-amber-200/75">{getMoodStatusLabel(mood)}</div>
+            <div className="text-[11px] text-amber-200/75">{statusLabel}</div>
           </div>
         </div>
 
@@ -571,7 +579,9 @@ export function ChatWorkspacePane({
           <button
             type="button"
             onClick={onCompactContext}
-            disabled={isStreaming || isCompacting || contextUsage.activeTurnCount <= 4}
+            disabled={
+              modelBlocked || isStreaming || isCompacting || contextUsage.activeTurnCount <= 4
+            }
             title="Summarize older turns into a working context checkpoint"
             className="flex items-center gap-1 rounded-lg border border-amber-100/10 bg-[#191512] px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:border-amber-300/30 hover:bg-[#211b17] disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -645,6 +655,15 @@ export function ChatWorkspacePane({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {runtimeDisplayState.canRetryPreparation && (
+                  <button
+                    type="button"
+                    className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-[#16110d]"
+                    onClick={onRetryPreparation}
+                  >
+                    Retry preparation
+                  </button>
+                )}
                 {runtimeDisplayState.canQuickPull && (
                   <button
                     type="button"
@@ -740,14 +759,20 @@ export function ChatWorkspacePane({
         {turns.length === 0 && (
           <div className="mx-auto mt-10 max-w-md rounded-2xl border border-amber-100/10 bg-[#161311] p-6 text-center">
             <div className="mb-3 flex justify-center">
-              <MacchiatoMascot mood={mood} size={52} />
+              <MacchiatoMascot mood={mood} statusLabel={statusLabel} size={52} />
             </div>
             <h3 className="text-sm font-semibold text-amber-50">
-              {hasWorkspace ? "Ready to brew in your workspace" : "Open a project folder to begin"}
+              {!hasWorkspace
+                ? "Open a project folder to begin"
+                : modelBlocked
+                  ? "Waiting for the MLX model"
+                  : "Ready to brew in your workspace"}
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-stone-400">
               {hasWorkspace
-                ? "Ask Macchiato to inspect files, implement features, write tests, or run commands locally."
+                ? modelBlocked
+                  ? "You can write a draft now and send it once the model is ready."
+                  : "Ask Macchiato to inspect files, implement features, write tests, or run commands locally."
                 : "Use the sidebar Open button to select a repository, then start prompting."}
             </p>
           </div>
@@ -942,7 +967,7 @@ export function ChatWorkspacePane({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={!hasWorkspace || draft.trim().length === 0}
+              disabled={modelBlocked || !hasWorkspace || draft.trim().length === 0}
               title="Send message"
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500 text-[#12100e] transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-stone-800 disabled:text-stone-500"
             >

@@ -51,6 +51,7 @@ pub fn run() {
             llm::stream_chat_completion,
             llm::cancel_chat_stream,
             llm::complete_chat_once,
+            llm::prepare_mlx_model,
             llm::warm_local_model,
             runtime::detect_installed_runtimes,
             runtime::get_local_runtime_status,
